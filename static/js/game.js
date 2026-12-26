@@ -5,6 +5,7 @@ let isHost = false;
 let gameState = null;
 let pollTimer = null;
 let aiStepTimer = null;
+let aiScheduledForPlayerId = null;
 let aiStepInFlight = false;
 let snapMode = false;
 let powerModalDismissed = false;
@@ -107,7 +108,6 @@ function stopPolling() {
         clearTimeout(pollTimer);
         pollTimer = null;
     }
-    stopAiTimer();
 }
 
 function stopAiTimer() {
@@ -115,6 +115,7 @@ function stopAiTimer() {
         clearTimeout(aiStepTimer);
         aiStepTimer = null;
     }
+    aiScheduledForPlayerId = null;
 }
 
 function maybeScheduleAiStep() {
@@ -127,13 +128,21 @@ function maybeScheduleAiStep() {
         stopAiTimer();
         return;
     }
-    if (aiStepTimer || aiStepInFlight) {
+    if (aiStepInFlight) {
         return;
+    }
+    if (aiStepTimer && aiScheduledForPlayerId === current.id) {
+        return;
+    }
+    if (aiStepTimer && aiScheduledForPlayerId !== current.id) {
+        stopAiTimer();
     }
     const delay = gameState.match_open ? 1600 : 900;
     const expectedId = current.id;
+    aiScheduledForPlayerId = expectedId;
     aiStepTimer = setTimeout(() => {
         aiStepTimer = null;
+        aiScheduledForPlayerId = null;
         triggerAiStep(expectedId);
     }, delay);
 }
@@ -141,6 +150,7 @@ function maybeScheduleAiStep() {
 async function triggerAiStep(expectedPlayerId) {
     if (aiStepInFlight || !roomCode || !playerId) return;
     aiStepInFlight = true;
+    aiScheduledForPlayerId = null;
     try {
         await apiCall('/ai-step/', 'POST', {
             player_id: playerId,
@@ -1168,6 +1178,7 @@ async function claimCooked() {
 }
 
 async function showGameOver() {
+    stopAiTimer();
     closePowerModal();
     try {
         const result = await apiCall(`/scores/${roomCode}/`);
@@ -1229,6 +1240,7 @@ async function showGameOver() {
 
 function backToLobby() {
     stopPolling();
+    stopAiTimer();
     aiStepInFlight = false;
     closePowerModal();
     clearSession();
