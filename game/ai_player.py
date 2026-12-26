@@ -68,28 +68,40 @@ def _own_slot_knowledge(player):
 
 
 def maybe_ai_snap(room, rng=None):
-    """Checks if any AI player remembers a carrot matching the open top discard."""
+    """Checks if AI players remember carrots matching the open top discard,
+    allowing chained snaps while match_open remains True."""
     if room.state != 'playing' or not room.match_open:
-        return None
-    top = room.get_top_discard()
-    if top is None:
         return None
 
     rng = rng or random
-    ai_players = list(room.players.filter(is_ai=True).order_by('position'))
-    rng.shuffle(ai_players)
+    snaps = []
+    while room.state == 'playing' and room.match_open:
+        top = room.get_top_discard()
+        if top is None:
+            break
 
-    for ai in ai_players:
-        cfg = _get_cfg(ai)
-        known, _ = _own_slot_knowledge(ai)
-        matching = [idx for idx, mem_card, _ in known if mem_card['value'] == top['value']]
-        if not matching:
-            continue
-        if rng.random() <= cfg['snap_chance']:
-            res, err = game_logic.try_match_carrot(ai, matching[0])
-            if err is None:
-                return {'player_id': ai.id, 'result': res}
-    return None
+        ai_players = list(room.players.filter(is_ai=True).order_by('position'))
+        rng.shuffle(ai_players)
+        snapped_this_pass = False
+
+        for ai in ai_players:
+            cfg = _get_cfg(ai)
+            known, _ = _own_slot_knowledge(ai)
+            matching = [idx for idx, mem_card, _ in known if mem_card['value'] == top['value']]
+            if not matching:
+                continue
+            if rng.random() <= cfg['snap_chance']:
+                res, err = game_logic.try_match_carrot(ai, matching[0])
+                if err is None:
+                    snaps.append({'player_id': ai.id, 'result': res})
+                    room.refresh_from_db()
+                    snapped_this_pass = True
+                    break
+
+        if not snapped_this_pass:
+            break
+
+    return snaps or None
 
 
 def _should_take_discard(player, top_discard, cfg):

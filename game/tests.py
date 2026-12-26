@@ -317,10 +317,14 @@ class TestMatching(TestCase):
         self.room.match_open = True
         self.room.save()
 
-    def test_match_succeeds_by_rank_across_suits(self):
+    def test_match_succeeds_by_rank_and_allows_chained_snaps(self):
         self.p1.set_carrot(1, make_card('5', 'spades'))
+        self.p1.set_carrot(2, make_card('5', 'clubs'))
         self.p1.save()
+        self.p0.set_carrot(0, make_card('5', 'diamonds'))
+        self.p0.save()
 
+        # First snap succeeds and keeps match_open=True
         res, err = game_logic.try_match_carrot(self.p1, 1)
         self.assertIsNone(err)
         self.assertTrue(res['matched'])
@@ -330,23 +334,47 @@ class TestMatching(TestCase):
         self.room.refresh_from_db()
         self.assertIsNone(self.p1.get_carrot(1))
         self.assertEqual(self.p1.active_carrot_count(), 3)
-        self.assertEqual(len(self.p1.get_carrots()), 4)
-        self.assertFalse(self.room.match_open)
+        self.assertTrue(self.room.match_open)
         self.assertEqual(self.room.get_top_discard(), make_card('5', 'spades'))
 
-        # Cannot double-match once match_open is closed
+        # Second snap on equivalent 5 succeeds (another player)
         res2, err2 = game_logic.try_match_carrot(self.p0, 0)
-        self.assertIsNone(res2)
-        self.assertEqual(err2, "No active discard to match right now")
+        self.assertIsNone(err2)
+        self.assertTrue(res2['matched'])
+        self.p0.refresh_from_db()
+        self.room.refresh_from_db()
+        self.assertIsNone(self.p0.get_carrot(0))
+        self.assertTrue(self.room.match_open)
+        self.assertEqual(self.room.get_top_discard(), make_card('5', 'diamonds'))
+
+        # Third snap on equivalent 5 also succeeds (same player chaining!)
+        res3, err3 = game_logic.try_match_carrot(self.p1, 2)
+        self.assertIsNone(err3)
+        self.assertTrue(res3['matched'])
+        self.p1.refresh_from_db()
+        self.room.refresh_from_db()
+        self.assertIsNone(self.p1.get_carrot(2))
+        self.assertTrue(self.room.match_open)
+        self.assertEqual(self.room.get_top_discard(), make_card('5', 'clubs'))
 
     def test_cannot_match_opponent_carrot(self):
         res, err = game_logic.try_match_carrot(self.p0, 0, target_player_id=self.p1.id)
         self.assertIsNone(res)
         self.assertEqual(err, "You can only match your own carrots")
 
-    def test_failed_match_adds_two_face_down_carrots_not_to_hand(self):
-        self.p1.set_carrot(0, make_card('K', 'clubs'))
+    def test_failed_match_discards_mistake_closes_snap_and_adds_two_penalties(self):
+        mistaken = make_card('K', 'clubs')
+        self.p1.set_carrot(0, mistaken)
         self.p1.save()
+        self.p0.set_carrot(0, make_card('K', 'spades'))
+        self.p0.save()
+
+        before_total = (
+            len(self.room.deck)
+            + len(self.room.discard_pile)
+            + self.p0.active_carrot_count()
+            + self.p1.active_carrot_count()
+        )
 
         res, err = game_logic.try_match_carrot(self.p1, 0)
         self.assertIsNone(err)
@@ -354,11 +382,31 @@ class TestMatching(TestCase):
         self.assertEqual(res['penalties_added'], 2)
 
         self.p1.refresh_from_db()
+        self.room.refresh_from_db()
+        # Mistaken K♣ is on discard pile and snapping is now closed
+        self.assertEqual(self.room.get_top_discard(), mistaken)
+        self.assertFalse(self.room.match_open)
+        # Slot 0 holds penalty #1, slot 4 holds penalty #2 (net +1 carrot: 4 -> 5), none in hand, none visible
         self.assertEqual(self.p1.hand, [])
-        self.assertEqual(len(self.p1.get_carrots()), 6)
-        self.assertEqual(self.p1.active_carrot_count(), 6)
+        self.assertEqual(len(self.p1.get_carrots()), 5)
+        self.assertEqual(self.p1.active_carrot_count(), 5)
+        self.assertIsNotNone(self.p1.get_carrot(0))
+        self.assertNotEqual(self.p1.get_carrot(0), mistaken)
+        self.assertNotIn(0, self.p1.peekable_slots)
         self.assertNotIn(4, self.p1.peekable_slots)
-        self.assertNotIn(5, self.p1.peekable_slots)
+
+        # Cannot snap on top of the mistakenly added K♣!
+        res2, err2 = game_logic.try_match_carrot(self.p0, 0)
+        self.assertIsNone(res2)
+        self.assertEqual(err2, "No active discard to match right now")
+
+        after_total = (
+            len(self.room.deck)
+            + len(self.room.discard_pile)
+            + self.p0.active_carrot_count()
+            + self.p1.active_carrot_count()
+        )
+        self.assertEqual(before_total, after_total)
 
 
 class TestCookedAndScoring(TestCase):

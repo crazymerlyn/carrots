@@ -1074,9 +1074,15 @@ function runNewLogAnimations(preRects) {
                 animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
                 pulseElement(discardEl, 'card-land', 340);
             } else if (entry.type === 'match_miss' && hl) {
+                const slotKey = `${hl.player_id}:${hl.carrot_index}`;
+                const slotRect = preRects.slots[slotKey] || postRects.slots[slotKey];
                 const slotEl = document.querySelector(`.card[data-player-id="${hl.player_id}"][data-carrot-index="${hl.carrot_index}"]`);
+                if (entry.card && slotRect) {
+                    animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
+                    pulseElement(discardEl, 'card-land', 340);
+                }
                 pulseElement(slotEl, 'card-shake', 460);
-                const toRect = postRects.opponents[hl.player_id] || slotEl?.getBoundingClientRect?.();
+                const toRect = postRects.slots[slotKey] || postRects.opponents[hl.player_id] || slotEl?.getBoundingClientRect?.();
                 animateCardFlight(deckRect, toRect, '', 'card-back');
             }
         }, idx * 220);
@@ -1225,12 +1231,10 @@ async function executeMatch(carrotIndex) {
             ? `${result.revealed_card.value}${getSuitSymbol(result.revealed_card.suit)}`
             : 'card';
         if (result.matched) {
-            showToast(`⚡ Matched ${cardText}! You shed carrot #${carrotIndex + 1}.`, 'success');
+            stopAiTimer();
+            showToast(`⚡ Matched ${cardText}! Shed carrot #${carrotIndex + 1} — keep snapping if you have another!`, 'success');
         } else {
-            if (result.revealed_card) {
-                setTempPeek(playerId, carrotIndex, result.revealed_card, 'MISSED', true);
-            }
-            showToast(`❌ Flipped ${cardText} — no match! +${result.penalties_added} penalty carrot(s).`, 'error');
+            showToast(`❌ Flipped ${cardText} — didn't match! Discarded + ${result.penalties_added} penalty carrot(s). Snapping closed.`, 'error');
         }
         await refreshGameState();
     } catch (error) {

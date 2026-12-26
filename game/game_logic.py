@@ -657,7 +657,7 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
         discard_pile = list(room.discard_pile)
         discard_pile.append(carrot)
         room.discard_pile = discard_pile
-        room.match_open = False
+        room.match_open = True
         _append_log(
             room,
             'match_hit',
@@ -673,20 +673,37 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
             'penalties_added': 0,
         }, None
 
+    # Mistake: discard the flipped card, close snapping so nobody can snap on top
+    # of it, and deal up to 2 unseen face-down penalty carrots.
+    discard_pile = list(room.discard_pile)
+    discard_pile.append(carrot)
+    room.discard_pile = discard_pile
+    room.match_open = False
+
+    player.set_carrot(carrot_index, None)
+    player.save()
+    _ai_forget_slot(room, player.id, carrot_index)
+    if player.is_ai:
+        player.refresh_from_db(fields=['ai_memory'])
+
     penalties_added = 0
-    for _ in range(2):
+    for idx in range(2):
         penalty, _ = draw_from_deck_pile(room)
         if penalty:
-            player.add_penalty_carrot(penalty)
+            if idx == 0:
+                player.set_carrot(carrot_index, penalty)
+            else:
+                player.add_penalty_carrot(penalty)
             penalties_added += 1
 
     player.save()
     _append_log(
         room,
         'match_miss',
-        f"❌ {player.name} flipped {card_label(carrot)} (needed {top_discard['value']}) and took {penalties_added} penalty carrot(s)!",
+        f"❌ {player.name} flipped {card_label(carrot)} (needed {top_discard['value']}) — discarded + {penalties_added} penalty carrot(s); snapping closed!",
         highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
         actor_id=player.id,
+        card=carrot,
     )
     room.save()
     return {
