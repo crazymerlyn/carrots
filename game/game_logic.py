@@ -1,9 +1,64 @@
+from datetime import timedelta
 import random
-from .models import Player, create_deck, card_label, card_score
+
+from django.utils import timezone
+
+from .models import Player, Room, create_deck, card_label, card_score
 
 
 POWER_VALUES = ('7', '8', '9')
 MAX_LOG_ENTRIES = 15
+VALID_STARTING_CARROTS = (4, 6)
+VALID_TARGET_SCORES = (0, 50, 100)
+VALID_TURN_TIMERS = (0, 20, 30, 45)
+
+
+def get_active_players(room):
+    return list(room.players.filter(is_spectator=False).order_by('position'))
+
+
+def get_host_player(room):
+    host = room.players.filter(is_host=True, is_ai=False).order_by('position').first()
+    if host is not None:
+        return host
+    return room.players.filter(is_ai=False).order_by('position').first()
+
+
+def is_player_host(room, player):
+    if player is None:
+        return False
+    host = get_host_player(room)
+    return host is not None and host.id == player.id
+
+
+def ensure_host(room):
+    room.players.filter(is_ai=True, is_host=True).update(is_host=False)
+    humans = list(room.players.filter(is_ai=False).order_by('position'))
+    if not humans:
+        return None
+    flagged = [h for h in humans if h.is_host]
+    if len(flagged) == 1:
+        return flagged[0]
+    host = humans[0]
+    for h in humans:
+        desired = (h.id == host.id)
+        if h.is_host != desired:
+            h.is_host = desired
+            h.save(update_fields=['is_host'])
+    return host
+
+
+def cleanup_stale_rooms(max_age_hours=48):
+    cutoff = timezone.now() - timedelta(hours=max_age_hours)
+    deleted, _ = Room.objects.filter(updated_at__lt=cutoff).delete()
+    return deleted
+
+
+def _repack_positions(players_qs):
+    for idx, p in enumerate(players_qs.order_by('position', 'id')):
+        if p.position != idx:
+            p.position = idx
+            p.save(update_fields=['position'])
 
 
 def _copy_ai_memory(ai):
@@ -110,7 +165,9 @@ def _require_turn(player, expected_phases=None):
     room = player.room
     if room.state != 'playing':
         return None, None, "Game is not in progress"
-    players = list(room.players.all().order_by('position'))
+    if player.is_spectator:
+        return None, None, "Spectators cannot act until the next round"
+    players = get_active_players(room)
     if not players:
         return None, None, "No players in room"
     current = players[room.current_turn_index % len(players)]
@@ -159,12 +216,25 @@ def draw_from_deck_pile(room):
     return card, reshuffled
 
 
-def start_game(room, increment_round=False):
-    players = list(room.players.all().order_by('position'))
-    if increment_round:
+def start_game(room, increment_round=False, reset_match=False):
+    room.players.filter(is_spectator=True).update(is_spectator=False)
+    _repack_positions(room.players.all())
+    players = get_active_players(room)
+
+    if reset_match:
+        room.round_number = 1
+        room.round_history = []
+        for p in players:
+            p.total_score = 0
+            p.wins = 0
+            p.save(update_fields=['total_score', 'wins'])
+    elif increment_round:
         room.round_number = (room.round_number or 1) + 1
     else:
         room.round_number = room.round_number or 1
+
+    n_carrots = room.starting_carrots if room.starting_carrots in VALID_STARTING_CARROTS else 4
+    peek_indices = [n_carrots - 2, n_carrots - 1]
 
     deck = create_deck()
     room.state = 'playing'
@@ -173,6 +243,7 @@ def start_game(room, increment_round=False):
     room.pending_power = ''
     room.match_open = False
     room.action_log = []
+    room.turn_started_at = timezone.now()
 
     if players:
         room.current_turn_index = (room.round_number - 1) % len(players)
@@ -180,17 +251,17 @@ def start_game(room, increment_round=False):
         room.current_turn_index = 0
 
     for player in players:
-        dealt = [deck.pop() for _ in range(4)]
+        dealt = [deck.pop() for _ in range(n_carrots)]
         player.carrots = dealt
         for i in range(4):
-            setattr(player, f'carrot_{i}', dealt[i])
-            setattr(player, f'visible_{i}', i in (2, 3))
-        player.peekable_slots = [2, 3]
+            setattr(player, f'carrot_{i}', dealt[i] if i < len(dealt) else None)
+            setattr(player, f'visible_{i}', i in peek_indices)
+        player.peekable_slots = list(peek_indices)
         player.hand = []
         player.has_claimed_cooked = False
         if player.is_ai:
             player.ai_memory = {
-                'own': {'2': dealt[2], '3': dealt[3]},
+                'own': {str(idx): dealt[idx] for idx in peek_indices},
                 'others': {},
             }
         else:
@@ -440,6 +511,9 @@ def use_power_eight(player, target_player_id, target_carrot_index):
     if target_player.id == player.id:
         return None, "Cannot target yourself with 8"
 
+    if target_player.is_spectator:
+        return None, "Cannot target a spectator"
+
     carrots = target_player.get_carrots()
     if target_carrot_index < 0 or target_carrot_index >= len(carrots):
         return None, "Invalid carrot index"
@@ -481,6 +555,9 @@ def use_power_nine(player, carrot1_player_id, carrot1_index, carrot2_player_id, 
     except Player.DoesNotExist:
         return False, "Player not found"
 
+    if player1.is_spectator:
+        return False, "Cannot target a spectator"
+
     carrots1 = player1.get_carrots()
     if carrot1_index < 0 or carrot1_index >= len(carrots1):
         return False, "Invalid carrot index"
@@ -506,6 +583,9 @@ def use_power_nine(player, carrot1_player_id, carrot1_index, carrot2_player_id, 
             player2 = Player.objects.get(id=carrot2_player_id, room=room)
         except Player.DoesNotExist:
             return False, "Player not found"
+
+        if player2.is_spectator:
+            return False, "Cannot target a spectator"
 
         carrots2 = player2.get_carrots()
         if carrot2_index < 0 or carrot2_index >= len(carrots2):
@@ -582,7 +662,7 @@ def claim_cooked(player):
 
 
 def get_next_turn(room, just_claimed_cooked=False):
-    players = list(room.players.all().order_by('position'))
+    players = get_active_players(room)
     if not players:
         return
 
@@ -593,13 +673,32 @@ def get_next_turn(room, just_claimed_cooked=False):
         room.turn_phase = 'draw'
         room.drawn_source = ''
         room.pending_power = ''
+        room.turn_started_at = None
 
         scored = [(p, p.calculate_score()) for p in players]
         min_score = min(score for _, score in scored)
+        round_entries = []
         for p, score in scored:
-            if score == min_score:
+            p.total_score = (p.total_score or 0) + score
+            is_winner = (score == min_score)
+            if is_winner:
                 p.wins = (p.wins or 0) + 1
-                p.save()
+            p.save(update_fields=['total_score', 'wins'])
+            round_entries.append({
+                'player_id': p.id,
+                'name': p.name,
+                'score': score,
+                'total_score': p.total_score,
+                'is_winner': is_winner,
+            })
+
+        round_entries.sort(key=lambda e: e['score'])
+        history = list(room.round_history or [])
+        history.append({
+            'round': room.round_number,
+            'scores': round_entries,
+        })
+        room.round_history = history
 
         _append_log(room, 'finish', "🏁 Game over! Final carrots revealed.")
         room.save()
@@ -609,6 +708,7 @@ def get_next_turn(room, just_claimed_cooked=False):
     room.turn_phase = 'draw'
     room.drawn_source = ''
     room.pending_power = ''
+    room.turn_started_at = timezone.now()
 
     next_player = players[room.current_turn_index]
     if next_player.has_claimed_cooked:
@@ -626,6 +726,9 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
     room = player.room
     if room.state != 'playing':
         return None, "Game is not in progress"
+
+    if player.is_spectator:
+        return None, "Spectators cannot match carrots"
 
     if target_player_id is not None and int(target_player_id) != player.id:
         return None, "You can only match your own carrots"
@@ -714,7 +817,7 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
 
 
 def calculate_scores(room):
-    players = list(room.players.all().order_by('position'))
+    players = get_active_players(room)
     hide_scores = (room.state == 'playing')
     raw_scores = []
     for player in players:
@@ -724,7 +827,9 @@ def calculate_scores(room):
             'name': player.name,
             'position': player.position,
             'score': score,
+            'total_score': player.total_score or 0,
             'wins': player.wins or 0,
+            'is_ai': player.is_ai,
             'has_claimed_cooked': player.has_claimed_cooked,
         }
         if room.state == 'finished':
@@ -749,3 +854,180 @@ def calculate_scores(room):
             entry['is_winner'] = (entry['score'] == min_score)
             entry.pop('position', None)
     return raw_scores
+
+
+def get_match_summary(room):
+    active = get_active_players(room)
+    target = room.target_score or 0
+    match_over = bool(
+        target
+        and room.state == 'finished'
+        and active
+        and any((p.total_score or 0) >= target for p in active)
+    )
+    match_winner_ids = []
+    if match_over and active:
+        min_total = min((p.total_score or 0) for p in active)
+        match_winner_ids = [p.id for p in active if (p.total_score or 0) == min_total]
+    return {
+        'target_score': target,
+        'match_over': match_over,
+        'match_winner_ids': match_winner_ids,
+        'round_history': list(room.round_history or []),
+    }
+
+
+def auto_play_timed_out_turn(room):
+    if room.state != 'playing':
+        return {'timed_out': False, 'reason': 'not_playing'}
+    if not room.turn_timer_seconds or room.turn_timer_seconds <= 0:
+        return {'timed_out': False, 'reason': 'no_timer'}
+    if room.turn_started_at is None:
+        return {'timed_out': False, 'reason': 'no_start_time'}
+    if timezone.now() < room.turn_started_at + timedelta(seconds=room.turn_timer_seconds):
+        return {'timed_out': False, 'reason': 'not_expired'}
+
+    active = get_active_players(room)
+    if not active:
+        return {'timed_out': False, 'reason': 'no_players'}
+
+    cur = active[room.current_turn_index % len(active)]
+
+    if room.turn_phase == 'draw':
+        card, err = draw_from_deck(cur)
+        if err and room.get_top_discard() and cur.active_carrot_count() > 0:
+            draw_from_discard(cur)
+        room.refresh_from_db()
+        cur.refresh_from_db()
+
+    if room.state == 'playing' and room.turn_phase == 'action':
+        if room.drawn_source == 'deck':
+            discard_from_hand(cur, 0)
+        else:
+            for idx, c in enumerate(cur.get_carrots()):
+                if c is not None:
+                    replace_carrot(cur, 0, idx)
+                    break
+        room.refresh_from_db()
+        cur.refresh_from_db()
+
+    if room.state == 'playing' and room.turn_phase == 'power':
+        skip_power(cur)
+        room.refresh_from_db()
+        cur.refresh_from_db()
+
+    if room.state == 'playing' and room.turn_phase == 'end_turn':
+        end_turn(cur)
+        room.refresh_from_db()
+
+    _append_log(
+        room,
+        'timeout',
+        f"⏱️ {cur.name}'s turn timed out — auto-played.",
+        actor_id=cur.id,
+    )
+    room.save()
+    return {'timed_out': True, 'player_id': cur.id}
+
+
+def leave_room(player):
+    room = player.room
+    if room.state == 'waiting' or player.is_spectator:
+        was_spectator = player.is_spectator
+        leaving_name = player.name
+        player.delete()
+        if not room.players.filter(is_ai=False).exists():
+            room.delete()
+            return {'status': 'room_closed'}
+        if room.state == 'waiting':
+            _repack_positions(room.players.all())
+        ensure_host(room)
+        if not was_spectator or room.state == 'playing':
+            _append_log(room, 'leave', f"{leaving_name} left the table.")
+        room.save()
+        return {'status': 'left'}
+
+    other_humans_exist = room.players.filter(is_ai=False).exclude(id=player.id).exists()
+    if not other_humans_exist:
+        room.delete()
+        return {'status': 'room_closed'}
+
+    base_name = player.name[:-6] if player.name.endswith(' (Bot)') else player.name
+    player.name = f"{base_name[:14]} (Bot)"
+    player.is_ai = True
+    player.is_host = False
+    player.ai_difficulty = 'medium'
+    player.token = ''
+    player.ai_memory = {'own': {}, 'others': {}}
+    player.save()
+
+    new_host = ensure_host(room)
+    msg = f"🤖 {base_name} left — {player.name} took over their seat."
+    if new_host:
+        msg += f" {new_host.name} is now host."
+    _append_log(room, 'takeover', msg, actor_id=player.id)
+    room.save()
+    return {'status': 'converted_to_bot', 'new_host_id': new_host.id if new_host else None}
+
+
+def kick_player(host, target_player_id):
+    room = host.room
+    if not is_player_host(room, host):
+        return False, "Only the host can kick players"
+    if host.id == target_player_id:
+        return False, "Cannot kick yourself"
+
+    try:
+        target = Player.objects.get(id=target_player_id, room=room)
+    except Player.DoesNotExist:
+        return False, "Player not found"
+
+    if room.state != 'waiting' and not target.is_spectator:
+        return False, "Can only kick players in the waiting room or spectators"
+
+    target_name = target.name
+    target.delete()
+    if room.state == 'waiting':
+        _repack_positions(room.players.all())
+    if room.state == 'playing':
+        _append_log(room, 'kick', f"{target_name} was removed by the host.")
+    room.save()
+    return True, None
+
+
+def convert_player_to_bot(host, target_player_id):
+    room = host.room
+    if not is_player_host(room, host):
+        return None, "Only the host can hand a seat to an AI bot"
+    if room.state != 'playing':
+        return None, "Bot takeover is only available during an active game"
+    if host.id == target_player_id:
+        return None, "Cannot convert yourself to a bot"
+
+    try:
+        target = Player.objects.get(id=target_player_id, room=room)
+    except Player.DoesNotExist:
+        return None, "Player not found"
+
+    if target.is_spectator:
+        return None, "Cannot convert a spectator to a bot"
+    if target.is_ai:
+        return None, "Player is already an AI bot"
+
+    base_name = target.name[:-6] if target.name.endswith(' (Bot)') else target.name
+    target.name = f"{base_name[:14]} (Bot)"
+    target.is_ai = True
+    target.is_host = False
+    target.ai_difficulty = 'medium'
+    target.token = ''
+    target.ai_memory = {'own': {}, 'others': {}}
+    target.save()
+
+    _append_log(
+        room,
+        'takeover',
+        f"🤖 {target.name} took over {base_name}'s seat.",
+        actor_id=target.id,
+    )
+    room.save()
+    return target, None

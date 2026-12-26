@@ -3,23 +3,162 @@ let playerToken = null;
 let roomCode = null;
 let isHost = false;
 let gameState = null;
+let currentEtag = null;
 let pollTimer = null;
 let aiStepTimer = null;
-let aiScheduledForPlayerId = null;
+let aiScheduledKey = null;
 let aiStepInFlight = false;
+let turnTimerInterval = null;
+let timedOutTurnKey = null;
+let serverClockOffsetMs = 0;
 let snapMode = false;
 let swapSelections = [];
 let localTempPeek = null;
 let lastSeenLogId = 0;
+let lastSoundLogId = 0;
 let lastAnimatedLogId = 0;
 let lastBoardRenderKey = '';
 let lastTurnPlayerId = null;
 let activeLobbyTab = 'solo';
 let soloNumBots = 2;
 let soloDifficulty = 'medium';
+let soloCarrots = 4;
+let soloTarget = 0;
+let mobileFeedExpanded = false;
 
 const API_BASE = '/api';
 const STORAGE_PREFIX = 'carrots_';
+const BOT_SPEEDS = {
+    chill: { normal: 1250, match: 2200, label: 'Chill', next: 'normal' },
+    normal: { normal: 750, match: 1500, label: 'Normal', next: 'fast' },
+    fast: { normal: 320, match: 850, label: 'Fast', next: 'chill' },
+};
+
+let soundMuted = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_PREFIX + 'soundMuted') === 'true');
+let fourColorDeck = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_PREFIX + 'fourColorDeck') === 'true');
+let botSpeed = (typeof localStorage !== 'undefined' && BOT_SPEEDS[localStorage.getItem(STORAGE_PREFIX + 'botSpeed')])
+    ? localStorage.getItem(STORAGE_PREFIX + 'botSpeed')
+    : 'normal';
+
+const SoundFX = {
+    ctx: null,
+    _ensureCtx() {
+        if (soundMuted || typeof window === 'undefined') return null;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return null;
+        try {
+            if (!this.ctx) {
+                this.ctx = new AudioCtx();
+            }
+            if (this.ctx.state === 'suspended' && typeof this.ctx.resume === 'function') {
+                this.ctx.resume().catch(() => {});
+            }
+            return this.ctx;
+        } catch {
+            return null;
+        }
+    },
+    _tone(freq, duration = 0.09, type = 'triangle', gainVal = 0.07, delay = 0, freqEnd = null) {
+        const ctx = this._ensureCtx();
+        if (!ctx) return;
+        try {
+            const now = ctx.currentTime + delay;
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = type;
+            osc.frequency.setValueAtTime(freq, now);
+            if (freqEnd) {
+                osc.frequency.exponentialRampToValueAtTime(freqEnd, now + duration);
+            }
+            gain.gain.setValueAtTime(0.0001, now);
+            gain.gain.exponentialRampToValueAtTime(gainVal, now + 0.012);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now);
+            osc.stop(now + duration + 0.02);
+        } catch {
+            // Audio playback is best-effort only
+        }
+    },
+    flip() {
+        this._tone(440, 0.06, 'triangle', 0.05, 0, 560);
+    },
+    snapHit() {
+        this._tone(587, 0.09, 'sine', 0.08, 0);
+        this._tone(880, 0.14, 'sine', 0.09, 0.06);
+    },
+    snapMiss() {
+        this._tone(210, 0.18, 'sawtooth', 0.06, 0, 145);
+    },
+    power() {
+        this._tone(523, 0.08, 'triangle', 0.07, 0);
+        this._tone(659, 0.11, 'triangle', 0.07, 0.07);
+    },
+    cooked() {
+        this._tone(392, 0.09, 'triangle', 0.08, 0);
+        this._tone(523, 0.09, 'triangle', 0.08, 0.08);
+        this._tone(659, 0.18, 'triangle', 0.09, 0.16);
+    },
+    yourTurn() {
+        this._tone(660, 0.09, 'sine', 0.05, 0, 784);
+    },
+    win() {
+        this._tone(523, 0.1, 'triangle', 0.08, 0);
+        this._tone(659, 0.1, 'triangle', 0.08, 0.09);
+        this._tone(784, 0.12, 'triangle', 0.08, 0.18);
+        this._tone(1046, 0.24, 'triangle', 0.09, 0.28);
+    },
+};
+
+function syncPreferenceButtons() {
+    if (typeof document === 'undefined') return;
+    document.body?.classList?.toggle('four-color-deck', fourColorDeck);
+
+    const soundBtn = document.getElementById('sound-toggle-btn');
+    if (soundBtn) {
+        soundBtn.textContent = soundMuted ? '🔇 Muted' : '🔊 Sound';
+        soundBtn.classList.toggle('toggle-on', !soundMuted);
+    }
+
+    const deckBtn = document.getElementById('deck-color-btn');
+    if (deckBtn) {
+        deckBtn.textContent = fourColorDeck ? '4-Color' : '2-Color';
+        deckBtn.classList.toggle('toggle-on', fourColorDeck);
+    }
+
+    const speedBtn = document.getElementById('bot-speed-btn');
+    if (speedBtn) {
+        const hasAi = Boolean(gameState?.players?.some(p => p.is_ai));
+        speedBtn.style.display = hasAi ? 'inline-flex' : 'none';
+        speedBtn.textContent = `AI: ${BOT_SPEEDS[botSpeed].label}`;
+    }
+}
+
+function toggleSound() {
+    soundMuted = !soundMuted;
+    localStorage.setItem(STORAGE_PREFIX + 'soundMuted', soundMuted);
+    syncPreferenceButtons();
+    if (!soundMuted) SoundFX.flip();
+}
+
+function toggleFourColorDeck() {
+    fourColorDeck = !fourColorDeck;
+    localStorage.setItem(STORAGE_PREFIX + 'fourColorDeck', fourColorDeck);
+    syncPreferenceButtons();
+    lastBoardRenderKey = '';
+    if (gameState) updateUI();
+}
+
+function cycleBotSpeed() {
+    botSpeed = BOT_SPEEDS[botSpeed]?.next || 'normal';
+    localStorage.setItem(STORAGE_PREFIX + 'botSpeed', botSpeed);
+    syncPreferenceButtons();
+    if (aiStepTimer) {
+        stopAiTimer();
+        maybeScheduleAiStep();
+    }
+}
 
 function escapeHtml(value) {
     return String(value ?? '')
@@ -90,7 +229,9 @@ async function apiCall(endpoint, method = 'GET', data = null) {
     const result = await response.json();
 
     if (!response.ok) {
-        throw new Error(result.error || 'API error');
+        const err = new Error(result.error || 'API error');
+        err.status = response.status;
+        throw err;
     }
 
     return result;
@@ -118,7 +259,14 @@ function stopAiTimer() {
         clearTimeout(aiStepTimer);
         aiStepTimer = null;
     }
-    aiScheduledForPlayerId = null;
+    aiScheduledKey = null;
+}
+
+function stopTurnTimer() {
+    if (turnTimerInterval) {
+        clearInterval(turnTimerInterval);
+        turnTimerInterval = null;
+    }
 }
 
 function clearTempPeek(shouldRender = false) {
@@ -166,32 +314,36 @@ function maybeScheduleAiStep() {
     if (aiStepInFlight) {
         return;
     }
-    if (aiStepTimer && aiScheduledForPlayerId === current.id) {
+    const desiredKey = `${current.id}:${gameState.turn_phase}:${gameState.state_version || 0}`;
+    if (aiStepTimer && aiScheduledKey === desiredKey) {
         return;
     }
-    if (aiStepTimer && aiScheduledForPlayerId !== current.id) {
+    if (aiStepTimer && aiScheduledKey !== desiredKey) {
         stopAiTimer();
     }
-    const delay = gameState.match_open ? 1600 : 900;
+    const speedCfg = BOT_SPEEDS[botSpeed] || BOT_SPEEDS.normal;
+    const delay = gameState.match_open ? speedCfg.match : speedCfg.normal;
     const expectedId = current.id;
-    aiScheduledForPlayerId = expectedId;
+    const expectedPhase = gameState.turn_phase;
+    aiScheduledKey = desiredKey;
     aiStepTimer = setTimeout(() => {
         aiStepTimer = null;
-        aiScheduledForPlayerId = null;
-        triggerAiStep(expectedId);
+        aiScheduledKey = null;
+        triggerAiStep(expectedId, expectedPhase);
     }, delay);
 }
 
-async function triggerAiStep(expectedPlayerId) {
+async function triggerAiStep(expectedPlayerId, expectedPhase) {
     if (aiStepInFlight || !roomCode || !playerId) return;
     aiStepInFlight = true;
-    aiScheduledForPlayerId = null;
+    aiScheduledKey = null;
     try {
         await apiCall('/ai-step/', 'POST', {
             player_id: playerId,
             expected_player_id: expectedPlayerId,
+            expected_phase: expectedPhase,
         });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         console.error('AI step error:', error);
     } finally {
@@ -200,14 +352,23 @@ async function triggerAiStep(expectedPlayerId) {
     }
 }
 
-function schedulePoll(delayMs = 2000) {
+function getPollInterval() {
+    if (!gameState) return 1500;
+    if (gameState.state === 'waiting') return 1500;
+    if (gameState.state === 'finished') return 3000;
+    if (gameState.match_open) return 650;
+    return 1400;
+}
+
+function schedulePoll(delayMs = null) {
     stopPolling();
     if (!roomCode) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const effectiveDelay = delayMs !== null ? delayMs : getPollInterval();
     pollTimer = setTimeout(async () => {
-        await refreshGameState();
-        const delay = gameState?.state === 'finished' ? 3000 : 2000;
-        schedulePoll(delay);
-    }, delayMs);
+        await refreshGameState(false);
+        schedulePoll(getPollInterval());
+    }, effectiveDelay);
 }
 
 function captureBoardRects() {
@@ -232,14 +393,68 @@ function captureBoardRects() {
     return rects;
 }
 
-async function refreshGameState() {
+function playSoundsForNewLogs(prevTurnId) {
+    const entries = gameState?.action_log || [];
+    const newEntries = entries.filter(e => e.id > lastSoundLogId);
+    if (newEntries.length) {
+        lastSoundLogId = entries[entries.length - 1].id;
+        const latest = newEntries[newEntries.length - 1];
+        if (latest.type === 'match_hit') SoundFX.snapHit();
+        else if (latest.type === 'match_miss') SoundFX.snapMiss();
+        else if (latest.type === 'cooked') SoundFX.cooked();
+        else if (latest.type?.startsWith('power_')) SoundFX.power();
+        else if (['draw', 'draw_discard', 'discard', 'replace'].includes(latest.type)) SoundFX.flip();
+    }
+    if (gameState?.state === 'playing' && prevTurnId !== gameState.current_player_id && gameState.current_player_id === playerId) {
+        SoundFX.yourTurn();
+    }
+}
+
+async function refreshGameState(force = false) {
     if (!roomCode) return;
     try {
         const query = playerId ? `?player_id=${playerId}` : '';
-        const state = await apiCall(`/game-state/${roomCode}/${query}`);
+        const headers = {};
+        if (playerToken) {
+            headers['X-Player-Token'] = playerToken;
+        }
+        if (currentEtag && !force) {
+            headers['If-None-Match'] = currentEtag;
+        }
+
+        const response = await fetch(`${API_BASE}/game-state/${roomCode}/${query}`, { method: 'GET', headers });
+        if (response.status === 304) {
+            maybeScheduleAiStep();
+            return;
+        }
+
+        if (response.status === 404 || response.status === 403) {
+            backToLobby();
+            showToast('Room closed or you were removed from the table.', 'info');
+            return;
+        }
+
+        const state = await response.json();
+        if (!response.ok) {
+            throw new Error(state.error || 'API error');
+        }
+
+        const newEtag = response.headers?.get?.('ETag') || response.headers?.get?.('etag');
+        if (newEtag) {
+            currentEtag = newEtag;
+        }
+
+        if (state.server_time) {
+            const parsed = Date.parse(state.server_time);
+            if (!Number.isNaN(parsed)) {
+                serverClockOffsetMs = parsed - Date.now();
+            }
+        }
+
         const prevState = gameState?.state;
         const prevRound = gameState?.round_number;
         const prevPower = gameState?.pending_power;
+        const prevTurnId = gameState?.current_player_id;
 
         const preRects = captureBoardRects();
         gameState = state;
@@ -253,23 +468,29 @@ async function refreshGameState() {
         if (prevRound && state.round_number !== prevRound) {
             lastAnimatedLogId = 0;
             lastSeenLogId = 0;
+            lastSoundLogId = 0;
             lastBoardRenderKey = '';
+            timedOutTurnKey = null;
             clearTempPeek(false);
         }
 
         const myPlayer = state.players.find(p => p.id === playerId);
         if (myPlayer) {
-            isHost = myPlayer.position === 0;
+            isHost = Boolean(myPlayer.is_host);
         }
+
+        syncPreferenceButtons();
 
         if (state.state === 'playing' && (prevState === 'finished' || (prevRound && state.round_number !== prevRound))) {
             showScreen('game-screen');
         }
 
         updateUI();
+        playSoundsForNewLogs(prevTurnId);
         runNewLogAnimations(preRects);
 
         if (state.state === 'finished' && prevState !== 'finished') {
+            stopTurnTimer();
             await showGameOver();
         }
     } catch (error) {
@@ -299,17 +520,29 @@ async function tryReconnect() {
     isHost = session.isHost;
 
     try {
-        const state = await apiCall(`/game-state/${roomCode}/?player_id=${playerId}`);
+        currentEtag = null;
+        const response = await fetch(`${API_BASE}/game-state/${roomCode}/?player_id=${playerId}`, {
+            method: 'GET',
+            headers: playerToken ? { 'X-Player-Token': playerToken } : {},
+        });
+        if (!response.ok) {
+            throw new Error('Reconnect failed');
+        }
+        const etag = response.headers?.get?.('ETag') || response.headers?.get?.('etag');
+        if (etag) currentEtag = etag;
+        const state = await response.json();
         const me = state.players.find(p => p.id === playerId);
         if (!me) {
             throw new Error('Player no longer in room');
         }
-        isHost = me.position === 0;
+        isHost = Boolean(me.is_host);
         gameState = state;
         const entries = state.action_log || [];
         lastAnimatedLogId = entries.length ? entries[entries.length - 1].id : 0;
         lastSeenLogId = lastAnimatedLogId;
+        lastSoundLogId = lastAnimatedLogId;
         saveSession();
+        syncPreferenceButtons();
 
         if (state.state === 'waiting') {
             showWaitingScreen();
@@ -319,7 +552,7 @@ async function tryReconnect() {
         } else if (state.state === 'finished') {
             await showGameOver();
         }
-        schedulePoll(2000);
+        schedulePoll();
         return true;
     } catch (error) {
         clearSession();
@@ -361,6 +594,20 @@ function selectSoloDifficulty(diff) {
     });
 }
 
+function selectSoloCarrots(count) {
+    soloCarrots = count;
+    document.querySelectorAll('#solo-carrots-group .seg-btn').forEach(btn => {
+        btn.classList.toggle('active', Number(btn.dataset.carrots) === count);
+    });
+}
+
+function selectSoloTarget(target) {
+    soloTarget = target;
+    document.querySelectorAll('#solo-target-group .seg-btn').forEach(btn => {
+        btn.classList.toggle('active', Number(btn.dataset.target) === target);
+    });
+}
+
 async function createSoloGame() {
     const name = document.getElementById('player-name').value.trim();
     if (!name) {
@@ -373,19 +620,23 @@ async function createSoloGame() {
             name,
             num_bots: soloNumBots,
             difficulty: soloDifficulty,
+            starting_carrots: soloCarrots,
+            target_score: soloTarget,
         });
         playerId = result.player_id;
         playerToken = result.player_token;
         roomCode = result.room_code;
         isHost = true;
+        currentEtag = null;
         lastSeenLogId = 0;
+        lastSoundLogId = 0;
         lastAnimatedLogId = 0;
         lastBoardRenderKey = '';
 
         saveSession();
-        await refreshGameState();
+        await refreshGameState(true);
         showScreen('game-screen');
-        schedulePoll(2000);
+        schedulePoll();
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -396,7 +647,7 @@ async function addBot() {
     const difficulty = select ? select.value : 'medium';
     try {
         await apiCall('/add-bot/', 'POST', { player_id: playerId, difficulty });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -408,10 +659,64 @@ async function removeBot(botPlayerId) {
             player_id: playerId,
             bot_player_id: botPlayerId,
         });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
+}
+
+async function kickPlayer(targetPlayerId) {
+    try {
+        await apiCall('/kick-player/', 'POST', {
+            player_id: playerId,
+            target_player_id: targetPlayerId,
+        });
+        await refreshGameState(true);
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function takeoverBot(targetPlayerId) {
+    try {
+        const res = await apiCall('/takeover-bot/', 'POST', {
+            player_id: playerId,
+            target_player_id: targetPlayerId,
+        });
+        showToast(`🤖 ${res.name} took over seat`, 'info');
+        await refreshGameState(true);
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function updateRoomSettings() {
+    if (!isHost || !playerId) return;
+    const starting_carrots = Number(document.getElementById('setting-carrots')?.value || 4);
+    const target_score = Number(document.getElementById('setting-target')?.value || 0);
+    const turn_timer_seconds = Number(document.getElementById('setting-timer')?.value || 0);
+    try {
+        await apiCall('/update-room-settings/', 'POST', {
+            player_id: playerId,
+            starting_carrots,
+            target_score,
+            turn_timer_seconds,
+        });
+        await refreshGameState(true);
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function leaveRoom() {
+    if (roomCode && playerId) {
+        try {
+            await apiCall('/leave-room/', 'POST', { player_id: playerId });
+        } catch {
+            // Room may already be closed
+        }
+    }
+    backToLobby();
 }
 
 async function createRoom() {
@@ -427,14 +732,16 @@ async function createRoom() {
         playerToken = result.player_token;
         roomCode = result.room_code;
         isHost = true;
+        currentEtag = null;
         lastSeenLogId = 0;
+        lastSoundLogId = 0;
         lastAnimatedLogId = 0;
         lastBoardRenderKey = '';
 
         saveSession();
-        await refreshGameState();
+        await refreshGameState(true);
         showWaitingScreen();
-        schedulePoll(2000);
+        schedulePoll();
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -455,14 +762,25 @@ async function joinRoom() {
         playerToken = result.player_token;
         roomCode = result.room_code;
         isHost = false;
+        currentEtag = null;
         lastSeenLogId = 0;
+        lastSoundLogId = 0;
         lastAnimatedLogId = 0;
         lastBoardRenderKey = '';
 
         saveSession();
-        await refreshGameState();
-        showWaitingScreen();
-        schedulePoll(2000);
+        await refreshGameState(true);
+        if (result.is_spectator) {
+            showToast('👀 Joined as spectator — you will be dealt in next round!', 'info');
+            if (gameState?.state === 'finished') {
+                await showGameOver();
+            } else {
+                showScreen('game-screen');
+            }
+        } else {
+            showWaitingScreen();
+        }
+        schedulePoll();
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -473,9 +791,9 @@ async function startGame() {
         await apiCall('/start-game/', 'POST', { player_id: playerId });
         lastAnimatedLogId = 0;
         lastBoardRenderKey = '';
-        await refreshGameState();
+        await refreshGameState(true);
         showScreen('game-screen');
-        schedulePoll(2000);
+        schedulePoll();
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -488,11 +806,12 @@ async function playAgain() {
         swapSelections = [];
         clearTempPeek(false);
         lastSeenLogId = 0;
+        lastSoundLogId = 0;
         lastAnimatedLogId = 0;
         lastBoardRenderKey = '';
-        await refreshGameState();
+        await refreshGameState(true);
         showScreen('game-screen');
-        schedulePoll(2000);
+        schedulePoll();
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -530,24 +849,52 @@ function updateWaitingRoom() {
     const playersList = document.getElementById('players-list');
     const countBadge = document.getElementById('player-count-badge');
     const startBtn = document.getElementById('start-btn');
+    const waitingMsg = document.getElementById('waiting-msg');
     const botControls = document.getElementById('bot-controls');
     const addBotBtn = document.getElementById('add-bot-btn');
+    const settingsPanel = document.getElementById('room-settings-panel');
+    const settingsSummary = document.getElementById('room-settings-summary');
 
     if (countBadge) {
         countBadge.textContent = `${gameState.players.length} / 8`;
     }
-    if (startBtn && isHost) {
-        startBtn.style.display = 'inline-flex';
+    if (startBtn) {
+        startBtn.style.display = isHost ? 'inline-flex' : 'none';
         startBtn.disabled = gameState.players.length < 2;
         startBtn.textContent = gameState.players.length < 2
             ? 'Need at least 2 players...'
             : 'Start Game';
+    }
+    if (waitingMsg) {
+        waitingMsg.style.display = isHost ? 'none' : 'block';
     }
     if (botControls) {
         botControls.style.display = isHost ? 'flex' : 'none';
     }
     if (addBotBtn) {
         addBotBtn.disabled = gameState.players.length >= 8;
+    }
+
+    const carrotsVal = String(gameState.starting_carrots || 4);
+    const targetVal = String(gameState.target_score || 0);
+    const timerVal = String(gameState.turn_timer_seconds || 0);
+
+    if (settingsPanel) {
+        settingsPanel.style.display = isHost ? 'grid' : 'none';
+        if (isHost) {
+            const cEl = document.getElementById('setting-carrots');
+            const tEl = document.getElementById('setting-target');
+            const tmEl = document.getElementById('setting-timer');
+            if (cEl) cEl.value = carrotsVal;
+            if (tEl) tEl.value = targetVal;
+            if (tmEl) tmEl.value = timerVal;
+        }
+    }
+    if (settingsSummary) {
+        settingsSummary.style.display = isHost ? 'none' : 'block';
+        const matchLabel = targetVal === '0' ? 'Single Round' : `To ${targetVal} pts`;
+        const timerLabel = timerVal === '0' ? 'No timer' : `${timerVal}s turns`;
+        settingsSummary.textContent = `Rules: ${carrotsVal} Carrots · ${matchLabel} · ${timerLabel}`;
     }
 
     playersList.innerHTML = gameState.players.map(p => `
@@ -557,9 +904,13 @@ function updateWaitingRoom() {
                 <span>${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${p.id === playerId ? ' (you)' : ''}</span>
             </div>
             <div>
-                ${p.position === 0 ? '<span class="host-tag">HOST</span>' : ''}
+                ${p.is_host ? '<span class="host-tag">HOST</span>' : ''}
                 ${p.is_ai ? `<span class="bot-tag">${escapeHtml(p.ai_difficulty || 'medium')}</span>` : ''}
-                ${isHost && p.is_ai ? `<button type="button" class="remove-bot-btn" onclick="removeBot(${p.id})">✕</button>` : ''}
+                ${isHost && p.id !== playerId
+                    ? (p.is_ai
+                        ? `<button type="button" class="remove-bot-btn" onclick="removeBot(${p.id})" title="Remove bot">✕</button>`
+                        : `<button type="button" class="remove-bot-btn" onclick="kickPlayer(${p.id})" title="Kick player">✕</button>`)
+                    : ''}
             </div>
         </div>
     `).join('');
@@ -619,10 +970,60 @@ function computeBoardRenderKey() {
     });
 }
 
+function updateTurnTimerDisplay() {
+    const pill = document.getElementById('turn-timer-pill');
+    const valEl = document.getElementById('turn-timer-val');
+    if (!pill || !valEl) return;
+
+    if (!gameState || gameState.state !== 'playing' || !gameState.turn_timer_seconds || !gameState.turn_started_at) {
+        pill.style.display = 'none';
+        pill.classList.remove('urgent');
+        return;
+    }
+
+    const startedMs = Date.parse(gameState.turn_started_at);
+    if (Number.isNaN(startedMs)) {
+        pill.style.display = 'none';
+        return;
+    }
+
+    const nowMs = Date.now() + serverClockOffsetMs;
+    const remainingMs = startedMs + (gameState.turn_timer_seconds * 1000) - nowMs;
+    const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000));
+    pill.style.display = 'inline-flex';
+    valEl.textContent = `${remainingSec}s`;
+    pill.classList.toggle('urgent', remainingSec <= 5);
+
+    const turnKey = `${gameState.round_number}:${gameState.current_player_id}:${gameState.turn_started_at}`;
+    if (remainingMs <= 0 && (isHost || remainingMs <= -2000) && timedOutTurnKey !== turnKey) {
+        timedOutTurnKey = turnKey;
+        apiCall('/timeout-turn/', 'POST', { player_id: playerId })
+            .then(() => refreshGameState(true))
+            .catch(() => {});
+    }
+}
+
+function startTurnTimer() {
+    stopTurnTimer();
+    updateTurnTimerDisplay();
+    if (gameState?.state === 'playing' && (gameState.turn_timer_seconds || 0) > 0 && gameState.turn_started_at) {
+        turnTimerInterval = setInterval(updateTurnTimerDisplay, 250);
+    }
+}
+
+function getAiStatusText(phase, pendingPower) {
+    if (phase === 'draw') return 'AI drawing...';
+    if (phase === 'action') return 'AI deciding...';
+    if (phase === 'power') return `AI using Power ${pendingPower || ''}...`;
+    if (phase === 'end_turn') return 'AI finishing...';
+    return 'AI thinking...';
+}
+
 function updateGameBoard() {
     const myPlayer = gameState.players.find(p => p.id === playerId);
+    const isSpectator = Boolean(myPlayer?.is_spectator);
     const currentPlayer = gameState.players.find(p => p.id === gameState.current_player_id);
-    const isMyTurn = gameState.current_player_id === playerId;
+    const isMyTurn = !isSpectator && gameState.current_player_id === playerId;
     const phase = gameState.turn_phase;
     const highlights = getRecentHighlights();
 
@@ -630,6 +1031,17 @@ function updateGameBoard() {
     document.getElementById('round-number').textContent = gameState.round_number || 1;
     document.getElementById('deck-count').textContent = gameState.deck_count;
     document.getElementById('deck-pile-count').textContent = gameState.deck_count;
+
+    const targetPill = document.getElementById('match-target-pill');
+    const targetValEl = document.getElementById('match-target-val');
+    if (targetPill && targetValEl) {
+        if ((gameState.target_score || 0) > 0) {
+            targetPill.style.display = 'inline-flex';
+            targetValEl.textContent = `${gameState.target_score} pts`;
+        } else {
+            targetPill.style.display = 'none';
+        }
+    }
 
     const turnIndicator = document.getElementById('turn-indicator');
     const turnChanged = lastTurnPlayerId !== gameState.current_player_id;
@@ -659,14 +1071,39 @@ function updateGameBoard() {
         cookedBanner.style.display = 'none';
     }
 
-    updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer);
+    const spectatorBanner = document.getElementById('spectator-banner');
+    const myArea = document.getElementById('my-area');
+    if (spectatorBanner) {
+        if (isSpectator) {
+            const nextRound = (gameState.round_number || 1) + 1;
+            spectatorBanner.textContent = `👀 Spectating Round ${gameState.round_number || 1} — you'll be dealt into Round ${nextRound} automatically!`;
+            spectatorBanner.style.display = 'block';
+        } else {
+            spectatorBanner.style.display = 'none';
+        }
+    }
+    if (myArea) {
+        myArea.style.display = isSpectator ? 'none' : 'block';
+    }
+
+    updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator);
+    startTurnTimer();
 
     const renderKey = computeBoardRenderKey();
     if (renderKey !== lastBoardRenderKey) {
         lastBoardRenderKey = renderKey;
 
         const deckPile = document.getElementById('deck-pile');
-        deckPile.className = `card card-back deck-card ${isMyTurn && phase === 'draw' ? 'draw-ready interactive' : ''}`;
+        const canDrawDeck = isMyTurn && phase === 'draw';
+        deckPile.className = `card card-back deck-card ${canDrawDeck ? 'draw-ready interactive' : ''}`;
+        if (canDrawDeck) {
+            deckPile.setAttribute('role', 'button');
+            deckPile.setAttribute('tabindex', '0');
+            deckPile.setAttribute('aria-label', `Draw from deck (${gameState.deck_count} cards)`);
+        } else {
+            deckPile.removeAttribute('role');
+            deckPile.removeAttribute('tabindex');
+        }
 
         const discardPile = document.getElementById('discard-pile');
         if (gameState.discard_pile) {
@@ -674,23 +1111,40 @@ function updateGameBoard() {
             const canDrawDiscard = isMyTurn && phase === 'draw' && (myPlayer?.active_carrot_count || 0) > 0;
             discardPile.className = `card face-up ${escapeHtml(card.suit)} discard-card ${canDrawDiscard ? 'draw-ready interactive' : ''}`;
             discardPile.innerHTML = renderCardInner(card);
+            if (canDrawDiscard) {
+                discardPile.setAttribute('role', 'button');
+                discardPile.setAttribute('tabindex', '0');
+                discardPile.setAttribute('aria-label', `Take ${card.value} of ${card.suit} from discard pile`);
+            } else {
+                discardPile.removeAttribute('role');
+                discardPile.removeAttribute('tabindex');
+            }
         } else {
             discardPile.className = 'card discard-card empty-slot';
             discardPile.innerHTML = '<span>Empty</span>';
+            discardPile.removeAttribute('role');
+            discardPile.removeAttribute('tabindex');
         }
 
         updateOpponents(myPlayer, isMyTurn, phase, highlights);
-        updateMyCarrots(myPlayer, isMyTurn, phase, highlights);
-        updateDrawnTray(myPlayer, isMyTurn, phase);
-        updateActionButtons(myPlayer, isMyTurn, phase);
+        if (!isSpectator) {
+            updateMyCarrots(myPlayer, isMyTurn, phase, highlights);
+            updateDrawnTray(myPlayer, isMyTurn, phase);
+        }
+        updateActionButtons(myPlayer, isMyTurn, phase, isSpectator);
         updateActionLog();
     }
 
     maybeScheduleAiStep();
 }
 
-function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer) {
+function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator = false) {
     const banner = document.getElementById('phase-banner');
+    if (isSpectator) {
+        banner.className = 'phase-banner';
+        banner.textContent = `Watching ${currentPlayer?.name || 'player'}'s turn...`;
+        return;
+    }
     if (snapMode) {
         banner.className = 'phase-banner snap-active';
         banner.textContent = '⚡ Snap Match active — click one of YOUR carrots with the same rank as the top discard (or Cancel Snap).';
@@ -748,20 +1202,27 @@ function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer) {
 
 function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
     const opponentsArea = document.getElementById('opponents-area');
-    const opponents = gameState.players.filter(p => p.id !== playerId);
+    const opponents = gameState.players.filter(p => p.id !== playerId && !p.is_spectator);
+    const spectators = gameState.players.filter(p => p.is_spectator);
     const canTargetOpp = !snapMode && isMyTurn && phase === 'power' && (gameState.pending_power === '8' || gameState.pending_power === '9');
 
-    opponentsArea.innerHTML = opponents.map(p => {
+    const oppHtml = opponents.map(p => {
         const isTheirTurn = gameState.current_player_id === p.id;
         const gridClass = p.carrots.length > 4 ? 'carrots-grid wide' : 'carrots-grid';
         const winsBadge = p.wins > 0 ? `<span class="badge">🏆 ${p.wins}</span>` : '';
         const cookedIcon = p.has_claimed_cooked ? ' 🔥' : '';
+        const takeoverBtn = (isHost && !p.is_ai && !myPlayer?.is_spectator)
+            ? `<button type="button" class="takeover-btn" onclick="takeoverBot(${p.id})" title="Hand seat to AI bot">🤖</button>`
+            : '';
 
         return `
             <div class="opponent ${isTheirTurn ? 'active-turn' : ''}" data-player-id="${p.id}">
                 <div class="opponent-header">
                     <span class="opponent-name">${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${cookedIcon}</span>
-                    ${winsBadge}
+                    <div style="display:flex;align-items:center;gap:6px;">
+                        ${winsBadge}
+                        ${takeoverBtn}
+                    </div>
                 </div>
                 <div class="${gridClass}">
                     ${p.carrots.map((c, i) => {
@@ -776,11 +1237,14 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
                         if (canTargetOpp) classes.push('selectable-power interactive');
                         if (isSwapPicked) classes.push('swap-selected');
                         if (hl) classes.push(hl);
+                        const a11y = canTargetOpp
+                            ? `role="button" tabindex="0" aria-label="${escapeHtml(p.name)} carrot #${i + 1}"`
+                            : '';
 
                         if (isTempPeek) {
                             return `
                                 <div class="card face-up ${escapeHtml(localTempPeek.card.suit)} card-flip-in ${classes.join(' ')}"
-                                     data-player-id="${p.id}" data-carrot-index="${i}"
+                                     data-player-id="${p.id}" data-carrot-index="${i}" ${a11y}
                                      onclick="handleOpponentCarrotClick(${p.id}, ${i})">
                                     <span class="peek-badge">${escapeHtml(localTempPeek.label)}</span>
                                     ${renderCardInner(localTempPeek.card)}
@@ -791,7 +1255,7 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
                         if (c.card) {
                             return `
                                 <div class="card face-up ${escapeHtml(c.card.suit)} ${classes.join(' ')}"
-                                     data-player-id="${p.id}" data-carrot-index="${i}"
+                                     data-player-id="${p.id}" data-carrot-index="${i}" ${a11y}
                                      onclick="handleOpponentCarrotClick(${p.id}, ${i})">
                                     ${renderCardInner(c.card)}
                                 </div>
@@ -800,7 +1264,7 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
 
                         return `
                             <div class="card card-back ${classes.join(' ')}"
-                                 data-player-id="${p.id}" data-carrot-index="${i}"
+                                 data-player-id="${p.id}" data-carrot-index="${i}" ${a11y}
                                  onclick="handleOpponentCarrotClick(${p.id}, ${i})">
                                 ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
                                 <span class="slot-badge">#${i + 1}</span>
@@ -810,11 +1274,25 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
                 </div>
                 <div class="opponent-meta">
                     <span>Carrots: ${p.active_carrot_count}</span>
-                    <span>${p.hand_count > 0 ? 'Holding card' : (isTheirTurn ? (p.is_ai ? 'AI thinking...' : 'Thinking...') : '')}</span>
+                    <span>${p.hand_count > 0 ? 'Holding card' : (isTheirTurn ? (p.is_ai ? getAiStatusText(phase, gameState.pending_power) : 'Thinking...') : '')}</span>
                 </div>
             </div>
         `;
     }).join('');
+
+    const specHtml = spectators.length
+        ? `<div class="opponent" style="min-width:150px;display:flex;flex-direction:column;justify-content:center;gap:6px;">
+                <div class="opponent-name">👀 Spectators</div>
+                ${spectators.map(s => `
+                    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.82rem;color:var(--text-muted);">
+                        <span>${escapeHtml(s.name)}${s.id === playerId ? ' (you)' : ''}</span>
+                        ${isHost && s.id !== playerId ? `<button type="button" class="remove-bot-btn" onclick="kickPlayer(${s.id})" title="Remove spectator">✕</button>` : ''}
+                    </div>
+                `).join('')}
+           </div>`
+        : '';
+
+    opponentsArea.innerHTML = oppHtml + specHtml;
 }
 
 function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
@@ -833,6 +1311,7 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
     const canReplace = !snapMode && isMyTurn && phase === 'action' && (myPlayer.hand?.length || 0) > 0;
     const canPowerOwn = !snapMode && isMyTurn && phase === 'power' && (gameState.pending_power === '7' || gameState.pending_power === '9');
     const canMatch = snapMode && gameState.match_open;
+    const isInteractive = canReplace || canPowerOwn || canMatch;
 
     const hasServerPeeks = myPlayer.carrots.some(c => c.peeking);
     const hasTempPeek = localTempPeek !== null;
@@ -868,6 +1347,9 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
         else if (canReplace) classes.push('selectable-replace interactive');
         if (isSwapPicked) classes.push('swap-selected');
         if (hl) classes.push(hl);
+        const a11y = isInteractive
+            ? `role="button" tabindex="0" aria-label="Your carrot #${i + 1}"`
+            : '';
 
         const displayCard = isTempPeek ? localTempPeek.card : c.card;
         if (displayCard) {
@@ -878,7 +1360,7 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
             return `
                 <div class="card face-up ${escapeHtml(displayCard.suit)} ${animClass} ${classes.join(' ')}"
                      data-player-id="${myPlayer.id}"
-                     data-carrot-index="${i}"
+                     data-carrot-index="${i}" ${a11y}
                      onclick="handleMyCarrotClick(${i})">
                     ${badgeHtml}
                     ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
@@ -891,7 +1373,7 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
         return `
             <div class="card card-back ${classes.join(' ')}"
                  data-player-id="${myPlayer.id}"
-                 data-carrot-index="${i}"
+                 data-carrot-index="${i}" ${a11y}
                  onclick="handleMyCarrotClick(${i})">
                 ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
                 <span class="slot-badge">#${i + 1}</span>
@@ -929,8 +1411,12 @@ function updateDrawnTray(myPlayer, isMyTurn, phase) {
     `;
 }
 
-function updateActionButtons(myPlayer, isMyTurn, phase) {
+function updateActionButtons(myPlayer, isMyTurn, phase, isSpectator = false) {
     const container = document.getElementById('action-buttons');
+    if (isSpectator) {
+        container.innerHTML = '';
+        return;
+    }
     const buttons = [];
 
     if (isMyTurn && phase === 'action' && gameState.drawn_source === 'deck') {
@@ -962,6 +1448,18 @@ function updateActionButtons(myPlayer, isMyTurn, phase) {
     container.innerHTML = buttons.join('');
 }
 
+function toggleMobileFeed() {
+    mobileFeedExpanded = !mobileFeedExpanded;
+    const panel = document.getElementById('activity-panel');
+    const btn = document.getElementById('feed-toggle-btn');
+    if (panel) {
+        panel.classList.toggle('collapsed-mobile', !mobileFeedExpanded);
+    }
+    if (btn) {
+        btn.textContent = mobileFeedExpanded ? 'Hide' : 'Show';
+    }
+}
+
 function updateActionLog() {
     const list = document.getElementById('action-log');
     if (!list) return;
@@ -971,6 +1469,11 @@ function updateActionLog() {
         const isNew = e.id > lastSeenLogId;
         return `<li class="${isNew ? 'feed-slide-in' : ''}">${escapeHtml(e.message)}</li>`;
     }).join('');
+
+    const preview = document.getElementById('feed-latest-preview');
+    if (preview) {
+        preview.textContent = entries.length ? entries[entries.length - 1].message : 'Waiting for action...';
+    }
 
     if (entries.length) {
         const latest = entries[entries.length - 1];
@@ -1099,7 +1602,7 @@ async function acknowledgePeek() {
     try {
         clearTempPeek(false);
         await apiCall('/acknowledge-peek/', 'POST', { player_id: playerId });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1112,7 +1615,7 @@ async function drawFromDeck() {
     clearTempPeek(false);
     try {
         await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'deck' });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1126,7 +1629,7 @@ async function drawFromDiscard() {
     clearTempPeek(false);
     try {
         await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'discard' });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1138,7 +1641,7 @@ async function discardCard() {
     }
     try {
         await apiCall('/discard-card/', 'POST', { player_id: playerId, hand_card_index: 0 });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1146,6 +1649,8 @@ async function discardCard() {
 
 function toggleSnapMode() {
     if (!gameState?.match_open) return;
+    const myPlayer = gameState.players.find(p => p.id === playerId);
+    if (!myPlayer || myPlayer.is_spectator || (myPlayer.active_carrot_count || 0) <= 0) return;
     snapMode = !snapMode;
     lastBoardRenderKey = '';
     updateUI();
@@ -1193,7 +1698,7 @@ async function handleMyCarrotClick(carrotIndex) {
                 hand_card_index: 0,
                 carrot_index: carrotIndex,
             });
-            await refreshGameState();
+            await refreshGameState(true);
         } catch (error) {
             showToast(error.message, 'error');
         }
@@ -1236,10 +1741,10 @@ async function executeMatch(carrotIndex) {
         } else {
             showToast(`❌ Flipped ${cardText} — didn't match! Discarded + ${result.penalties_added} penalty carrot(s). Snapping closed.`, 'error');
         }
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
-        await refreshGameState();
+        await refreshGameState(true);
     }
 }
 
@@ -1253,7 +1758,7 @@ async function usePowerSeven(carrotIndex) {
         if (result.carrot) {
             setTempPeek(playerId, carrotIndex, result.carrot, 'PEEK', false);
         }
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1270,7 +1775,7 @@ async function usePowerEight(targetPlayerId, carrotIndex) {
         if (result.carrot) {
             setTempPeek(targetPlayerId, carrotIndex, result.carrot, 'PEEK', false);
         }
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1298,10 +1803,10 @@ async function executePowerNine() {
             carrot2_index: second.carrotIndex,
         });
         showToast(`Swapped ${first.playerName} #${first.carrotIndex + 1} ↔ ${second.playerName} #${second.carrotIndex + 1}`, 'success');
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
-        await refreshGameState();
+        await refreshGameState(true);
     }
 }
 
@@ -1310,7 +1815,7 @@ async function skipPower() {
     lastBoardRenderKey = '';
     try {
         await apiCall('/skip-power/', 'POST', { player_id: playerId });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1320,7 +1825,7 @@ async function endTurn() {
     clearTempPeek(false);
     try {
         await apiCall('/end-turn/', 'POST', { player_id: playerId });
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1331,7 +1836,7 @@ async function claimCooked() {
     try {
         await apiCall('/claim-cooked/', 'POST', { player_id: playerId });
         showToast('🔥 You claimed Cooked! Everyone (including you) gets one final turn.', 'info');
-        await refreshGameState();
+        await refreshGameState(true);
     } catch (error) {
         showToast(error.message, 'error');
     }
@@ -1339,20 +1844,43 @@ async function claimCooked() {
 
 async function showGameOver() {
     stopAiTimer();
+    stopTurnTimer();
     clearTempPeek(false);
     try {
         const result = await apiCall(`/scores/${roomCode}/`);
         const winners = result.scores.filter(s => s.is_winner);
         const titleEl = document.getElementById('gameover-title');
         const subEl = document.getElementById('gameover-subtitle');
+        const matchBanner = document.getElementById('match-banner');
+        const historyEl = document.getElementById('round-history');
 
-        titleEl.textContent = `Round ${result.round_number || 1} Complete!`;
+        if (winners.some(w => w.player_id === playerId)) {
+            SoundFX.win();
+        }
+
+        titleEl.textContent = result.match_over
+            ? `Match Complete after Round ${result.round_number || 1}!`
+            : `Round ${result.round_number || 1} Complete!`;
         if (winners.length === 1) {
-            subEl.textContent = `🏆 ${winners[0].name} wins with ${winners[0].score} points!`;
+            subEl.textContent = `🏆 ${winners[0].name} wins the round with ${winners[0].score} points!`;
         } else if (winners.length > 1) {
             subEl.textContent = `🏆 Tie between ${winners.map(w => w.name).join(' & ')} (${winners[0].score} pts)!`;
         } else {
             subEl.textContent = '';
+        }
+
+        if (matchBanner) {
+            if ((result.target_score || 0) > 0) {
+                if (result.match_over && result.match_winner_ids?.length) {
+                    const mWinners = result.scores.filter(s => result.match_winner_ids.includes(s.player_id));
+                    matchBanner.textContent = `👑 MATCH CHAMPION: ${mWinners.map(w => w.name).join(' & ')} (${mWinners[0]?.total_score ?? 0} total pts, Goal ${result.target_score})!`;
+                } else {
+                    matchBanner.textContent = `🎯 Match Goal: Lowest total when someone reaches ${result.target_score} pts`;
+                }
+                matchBanner.style.display = 'block';
+            } else {
+                matchBanner.style.display = 'none';
+            }
         }
 
         const scoresList = document.getElementById('final-scores');
@@ -1360,11 +1888,11 @@ async function showGameOver() {
             <div class="score-item ${s.is_winner ? 'winner' : ''}">
                 <div class="score-item-top">
                     <span>
-                        ${s.is_winner ? '🏆 ' : ''}${escapeHtml(s.name)}
+                        ${s.is_winner ? '🏆 ' : ''}${s.is_ai ? '🤖 ' : ''}${escapeHtml(s.name)}
                         ${s.has_claimed_cooked ? ' 🔥' : ''}
                         ${s.wins > 0 ? `<span class="badge" style="margin-left: 6px;">Wins: ${s.wins}</span>` : ''}
                     </span>
-                    <span>${s.score} pts</span>
+                    <span>${s.score} pts${(result.target_score || 0) > 0 || (result.round_number || 1) > 1 ? ` <small style="color:var(--text-muted);font-weight:500;">(Total: ${s.total_score ?? s.score})</small>` : ''}</span>
                 </div>
                 ${s.carrots ? `
                     <div class="score-cards-row">
@@ -1385,10 +1913,32 @@ async function showGameOver() {
             </div>
         `).join('');
 
+        if (historyEl) {
+            const history = result.round_history || [];
+            if (history.length > 0) {
+                historyEl.style.display = 'block';
+                historyEl.innerHTML = `
+                    <div class="round-history-title">Round History</div>
+                    <div class="round-history-list">
+                        ${history.map(rh => `
+                            <div class="round-history-row">
+                                <strong>Round ${rh.round}</strong>
+                                <span>${rh.scores.map(sc => `${escapeHtml(sc.name)}: ${sc.score}${sc.is_winner ? ' 🏆' : ''}`).join(' · ')}</span>
+                            </div>
+                        `).join('')}
+                    </div>
+                `;
+            } else {
+                historyEl.style.display = 'none';
+                historyEl.innerHTML = '';
+            }
+        }
+
         const playAgainBtn = document.getElementById('play-again-btn');
         const waitMsg = document.getElementById('play-again-wait-msg');
         if (playAgainBtn && waitMsg) {
             playAgainBtn.style.display = isHost ? 'inline-flex' : 'none';
+            playAgainBtn.textContent = result.match_over ? 'Start New Match' : 'Play Next Round';
             waitMsg.style.display = isHost ? 'none' : 'block';
         }
 
@@ -1401,6 +1951,7 @@ async function showGameOver() {
 function backToLobby() {
     stopPolling();
     stopAiTimer();
+    stopTurnTimer();
     aiStepInFlight = false;
     clearTempPeek(false);
     clearSession();
@@ -1409,12 +1960,16 @@ function backToLobby() {
     roomCode = null;
     isHost = false;
     gameState = null;
+    currentEtag = null;
+    timedOutTurnKey = null;
     snapMode = false;
     swapSelections = [];
     lastSeenLogId = 0;
+    lastSoundLogId = 0;
     lastAnimatedLogId = 0;
     lastBoardRenderKey = '';
     lastTurnPlayerId = null;
+    syncPreferenceButtons();
 
     showScreen('lobby-screen');
 }
@@ -1427,7 +1982,78 @@ function closeRulesModal() {
     document.getElementById('rules-modal').style.display = 'none';
 }
 
+function handleGlobalKeydown(e) {
+    if (e.key === 'Escape') {
+        closeRulesModal();
+        if (snapMode) {
+            snapMode = false;
+            lastBoardRenderKey = '';
+            updateUI();
+        }
+        if (swapSelections.length > 0) {
+            resetSwapSelection();
+        }
+        return;
+    }
+
+    const activeEl = document.activeElement;
+    if ((e.key === 'Enter' || e.key === ' ') && activeEl?.classList?.contains('interactive')) {
+        e.preventDefault();
+        activeEl.click();
+        return;
+    }
+
+    const tag = (e.target?.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if (e.key === '?') {
+        e.preventDefault();
+        openRulesModal();
+        return;
+    }
+
+    if (!gameState || gameState.state !== 'playing') return;
+    const myPlayer = gameState.players.find(p => p.id === playerId);
+    if (!myPlayer || myPlayer.is_spectator) return;
+
+    const k = e.key.toLowerCase();
+    const isMyTurn = gameState.current_player_id === playerId;
+    const phase = gameState.turn_phase;
+
+    if (k === 'd' && isMyTurn && phase === 'draw') {
+        e.preventDefault();
+        drawFromDeck();
+    } else if (k === 'f' && isMyTurn && phase === 'draw') {
+        e.preventDefault();
+        drawFromDiscard();
+    } else if (k === 'x' && isMyTurn && phase === 'action' && gameState.drawn_source === 'deck') {
+        e.preventDefault();
+        discardCard();
+    } else if (k === 'x' && isMyTurn && phase === 'power') {
+        e.preventDefault();
+        skipPower();
+    } else if (k === 's' && gameState.match_open) {
+        e.preventDefault();
+        toggleSnapMode();
+    } else if (k === 'e' && isMyTurn && phase === 'end_turn') {
+        e.preventDefault();
+        endTurn();
+    } else if (k === 'c' && isMyTurn && phase === 'end_turn' && !gameState.cooked_by_id) {
+        e.preventDefault();
+        claimCooked();
+    } else if (/^[1-8]$/.test(k)) {
+        const idx = Number(k) - 1;
+        if (idx < (myPlayer.carrots?.length || 0)) {
+            e.preventDefault();
+            handleMyCarrotClick(idx);
+        }
+    }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+    syncPreferenceButtons();
+
     const nameInput = document.getElementById('player-name');
     const codeInput = document.getElementById('room-code-input');
 
@@ -1442,17 +2068,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.key === 'Enter') joinRoom();
     });
 
-    document.addEventListener('keydown', e => {
-        if (e.key === 'Escape') {
-            closeRulesModal();
-            if (snapMode) {
-                snapMode = false;
-                lastBoardRenderKey = '';
-                updateUI();
-            }
-            if (swapSelections.length > 0) {
-                resetSwapSelection();
-            }
+    document.addEventListener('keydown', handleGlobalKeydown);
+    document.addEventListener('visibilitychange', () => {
+        if (!roomCode) return;
+        if (document.hidden) {
+            stopPolling();
+        } else {
+            refreshGameState(false).then(() => schedulePoll());
         }
     });
 

@@ -1,9 +1,18 @@
+from datetime import timedelta
 import json
+import os
+import random
+from io import StringIO
+from unittest.mock import patch
+
 from django.apps import apps
-from django.test import TestCase, Client
+from django.core.cache import cache
+from django.core.management import call_command
+from django.test import TestCase, Client, override_settings
+from django.utils import timezone
 from importlib import import_module
 
-from .models import Room, Player, create_deck, card_score, card_key, card_label, SUITS, VALUES
+from .models import Room, Player, create_deck, card_score, card_key, card_label, generate_room_code, SUITS, VALUES
 from . import game_logic
 from . import ai_player
 
@@ -1172,3 +1181,349 @@ class TestSoloAndAI(TestCase):
         self.assertEqual(s2['round_number'], 2)
         cur2 = next(p for p in s2['players'] if p['id'] == s2['current_player_id'])
         self.assertTrue(cur2['is_ai'])
+
+
+class TestImprovementsAndLifecycle(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+    def test_unambiguous_room_codes_exclude_confusable_chars(self):
+        for _ in range(200):
+            code = generate_room_code()
+            self.assertEqual(len(code), 6)
+            for bad in ('0', 'O', '1', 'I'):
+                self.assertNotIn(bad, code)
+
+    def test_state_version_and_etag_304_invalidation(self):
+        host = self.client.post(
+            '/api/create-room/',
+            data=json.dumps({'name': 'Alice'}),
+            content_type='application/json',
+        ).json()
+        code = host['room_code']
+        headers = auth_headers(Player.objects.get(id=host['player_id']))
+
+        r1 = self.client.get(f"/api/game-state/{code}/?player_id={host['player_id']}", **headers)
+        self.assertEqual(r1.status_code, 200)
+        etag1 = r1['ETag']
+        v1 = r1.json()['state_version']
+
+        # Re-querying with matching ETag returns 304 Not Modified
+        r_304 = self.client.get(
+            f"/api/game-state/{code}/?player_id={host['player_id']}",
+            HTTP_IF_NONE_MATCH=etag1,
+            **headers,
+        )
+        self.assertEqual(r_304.status_code, 304)
+
+        # Mutating room via join bumps state_version and invalidates old ETag
+        self.client.post(
+            '/api/join-room/',
+            data=json.dumps({'name': 'Bob', 'room_code': code}),
+            content_type='application/json',
+        )
+        r2 = self.client.get(
+            f"/api/game-state/{code}/?player_id={host['player_id']}",
+            HTTP_IF_NONE_MATCH=etag1,
+            **headers,
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertGreater(r2.json()['state_version'], v1)
+        self.assertNotEqual(r2['ETag'], etag1)
+
+    def test_step_by_step_ai_execution_and_single_snap(self):
+        room = Room.objects.create()
+        human = Player.objects.create(room=room, name='Human', position=0, is_host=True)
+        bot = Player.objects.create(room=room, name='Pip', position=1, is_ai=True, ai_difficulty='hard')
+        game_logic.start_game(room)
+
+        bot.carrots = [make_card('5', 'clubs'), make_card('8', 'diamonds'), make_card('2', 'hearts'), make_card('3', 'spades')]
+        bot.ai_memory = {
+            'own': {
+                '0': make_card('5', 'clubs'),
+                '1': make_card('8', 'diamonds'),
+                '2': make_card('2', 'hearts'),
+                '3': make_card('3', 'spades'),
+            },
+            'others': {},
+        }
+        bot.save()
+
+        room.current_turn_index = 1
+        room.turn_phase = 'draw'
+        room.match_open = True
+        room.discard_pile = [make_card('5', 'spades')]
+        room.deck = [make_card('9', 'clubs')]
+        room.save()
+
+        rng = random.Random(1)
+        # Step 1: AI snaps ONE card and leaves match_open=True so humans can still chain
+        s1 = ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='draw', rng=rng)
+        self.assertTrue(s1['acted'])
+        self.assertEqual(s1['step'], 'snap')
+        room.refresh_from_db()
+        self.assertTrue(room.match_open)
+        self.assertEqual(room.turn_phase, 'draw')
+
+        # Wrong expected_phase cleanly no-ops
+        noop = ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='power', rng=rng)
+        self.assertFalse(noop['acted'])
+        self.assertEqual(noop['reason'], 'phase_changed')
+
+        # Step 2: draw
+        s2 = ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='draw', rng=rng)
+        self.assertTrue(s2['acted'])
+        self.assertEqual(s2['step'], 'draw')
+        room.refresh_from_db()
+        self.assertEqual(room.turn_phase, 'action')
+
+        # Step 3: action (discards 9♣ -> enters power phase)
+        s3 = ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='action', rng=rng)
+        self.assertTrue(s3['acted'])
+        self.assertEqual(s3['step'], 'action')
+        room.refresh_from_db()
+        self.assertEqual(room.turn_phase, 'power')
+
+        # Step 4: power
+        s4 = ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='power', rng=rng)
+        self.assertTrue(s4['acted'])
+        self.assertEqual(s4['step'], 'power')
+        room.refresh_from_db()
+        self.assertEqual(room.turn_phase, 'end_turn')
+
+        # Step 5: end_turn -> advances back to human
+        s5 = ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='end_turn', rng=rng)
+        self.assertTrue(s5['acted'])
+        self.assertEqual(s5['step'], 'end_turn')
+        room.refresh_from_db()
+        self.assertEqual(room.current_turn_index, 0)
+        self.assertEqual(room.turn_phase, 'draw')
+
+    def test_leave_room_host_transfer_bot_takeover_and_room_cleanup(self):
+        h = self.client.post('/api/create-room/', data=json.dumps({'name': 'Alice'}), content_type='application/json').json()
+        p2 = self.client.post('/api/join-room/', data=json.dumps({'name': 'Bob', 'room_code': h['room_code']}), content_type='application/json').json()
+        code = h['room_code']
+
+        # In waiting room, host Alice leaves -> Bob becomes host & position 0
+        r = self.client.post(
+            '/api/leave-room/',
+            data=json.dumps({'player_id': h['player_id']}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=h['player_token'],
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()['status'], 'left')
+
+        bob_state = self.client.get(
+            f"/api/game-state/{code}/?player_id={p2['player_id']}",
+            HTTP_X_PLAYER_TOKEN=p2['player_token'],
+        ).json()
+        self.assertEqual(bob_state['host_player_id'], p2['player_id'])
+        self.assertTrue(bob_state['players'][0]['is_host'])
+
+        # Add Cara & start game; then Bob (host) leaves mid-game -> converted to Bot & Cara becomes host
+        p3 = self.client.post('/api/join-room/', data=json.dumps({'name': 'Cara', 'room_code': code}), content_type='application/json').json()
+        self.client.post('/api/start-game/', data=json.dumps({'player_id': p2['player_id']}), content_type='application/json', HTTP_X_PLAYER_TOKEN=p2['player_token'])
+
+        r_mid = self.client.post(
+            '/api/leave-room/',
+            data=json.dumps({'player_id': p2['player_id']}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=p2['player_token'],
+        )
+        self.assertEqual(r_mid.status_code, 200)
+        self.assertEqual(r_mid.json()['status'], 'converted_to_bot')
+        self.assertEqual(r_mid.json()['new_host_id'], p3['player_id'])
+
+        # Now Cara (last human) leaves -> entire room closes (404)
+        r_last = self.client.post(
+            '/api/leave-room/',
+            data=json.dumps({'player_id': p3['player_id']}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=p3['player_token'],
+        )
+        self.assertEqual(r_last.status_code, 200)
+        self.assertEqual(r_last.json()['status'], 'room_closed')
+        self.assertEqual(self.client.get(f'/api/game-state/{code}/').status_code, 404)
+
+    def test_kick_takeover_and_late_spectator_promotion(self):
+        h = self.client.post('/api/create-room/', data=json.dumps({'name': 'Alice'}), content_type='application/json').json()
+        p2 = self.client.post('/api/join-room/', data=json.dumps({'name': 'Bob', 'room_code': h['room_code']}), content_type='application/json').json()
+        p3 = self.client.post('/api/join-room/', data=json.dumps({'name': 'KickMe', 'room_code': h['room_code']}), content_type='application/json').json()
+        h_hdr = {'HTTP_X_PLAYER_TOKEN': h['player_token']}
+        p2_hdr = {'HTTP_X_PLAYER_TOKEN': p2['player_token']}
+        code = h['room_code']
+
+        # Non-host cannot kick
+        self.assertEqual(
+            self.client.post('/api/kick-player/', data=json.dumps({'player_id': p2['player_id'], 'target_player_id': p3['player_id']}), content_type='application/json', **p2_hdr).status_code,
+            400,
+        )
+        # Host kicks KickMe in waiting room
+        self.assertEqual(
+            self.client.post('/api/kick-player/', data=json.dumps({'player_id': h['player_id'], 'target_player_id': p3['player_id']}), content_type='application/json', **h_hdr).status_code,
+            200,
+        )
+        self.assertEqual(self.client.get(f"/api/game-state/{code}/?player_id={p3['player_id']}", HTTP_X_PLAYER_TOKEN=p3['player_token']).status_code, 404)
+
+        # Start game with Alice and Bob -> Sam joins late as spectator
+        self.client.post('/api/start-game/', data=json.dumps({'player_id': h['player_id']}), content_type='application/json', **h_hdr)
+        spec = self.client.post('/api/join-room/', data=json.dumps({'name': 'Sam', 'room_code': code}), content_type='application/json').json()
+        self.assertTrue(spec['is_spectator'])
+
+        # Spectator cannot draw or match
+        self.assertEqual(
+            self.client.post('/api/draw-card/', data=json.dumps({'player_id': spec['player_id'], 'source': 'deck'}), content_type='application/json', HTTP_X_PLAYER_TOKEN=spec['player_token']).status_code,
+            400,
+        )
+
+        # Host converts Bob to a bot mid-game via /api/takeover-bot/
+        r_take = self.client.post('/api/takeover-bot/', data=json.dumps({'player_id': h['player_id'], 'target_player_id': p2['player_id']}), content_type='application/json', **h_hdr)
+        self.assertEqual(r_take.status_code, 200)
+        self.assertIn('(Bot)', r_take.json()['name'])
+
+        # Taken-over human is rejected with 403 on both game-state and turn actions
+        self.assertEqual(
+            self.client.get(f"/api/game-state/{code}/?player_id={p2['player_id']}", **p2_hdr).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post('/api/draw-card/', data=json.dumps({'player_id': p2['player_id'], 'source': 'deck'}), content_type='application/json', **p2_hdr).status_code,
+            403,
+        )
+
+        # Adding two spectators mid-game, kicking the first, and adding a third avoids position collision
+        sp1 = self.client.post('/api/join-room/', data=json.dumps({'name': 'Spec1', 'room_code': code}), content_type='application/json').json()
+        sp2 = self.client.post('/api/join-room/', data=json.dumps({'name': 'Spec2', 'room_code': code}), content_type='application/json').json()
+        self.assertEqual(
+            self.client.post('/api/kick-player/', data=json.dumps({'player_id': h['player_id'], 'target_player_id': sp1['player_id']}), content_type='application/json', **h_hdr).status_code,
+            200,
+        )
+        sp3 = self.client.post('/api/join-room/', data=json.dumps({'name': 'Spec3', 'room_code': code}), content_type='application/json')
+        self.assertEqual(sp3.status_code, 200)
+        self.assertTrue(sp3.json()['is_spectator'])
+        # Clean up extra spectators to keep remaining Round 2 assertion focused on Sam
+        Player.objects.filter(id__in=[sp2['player_id'], sp3.json()['player_id']]).delete()
+
+        # Finish round & start Round 2 -> Sam is promoted into active play!
+        room = Room.objects.get(code=code)
+        room.state = 'finished'
+        room.save()
+        self.client.post('/api/play-again/', data=json.dumps({'player_id': h['player_id']}), content_type='application/json', **h_hdr)
+        spec_p = Player.objects.get(id=spec['player_id'])
+        self.assertFalse(spec_p.is_spectator)
+        self.assertEqual(spec_p.active_carrot_count(), 4)
+
+    def test_six_carrots_target_score_match_and_settings(self):
+        h = self.client.post('/api/create-room/', data=json.dumps({'name': 'Alice'}), content_type='application/json').json()
+        p2 = self.client.post('/api/join-room/', data=json.dumps({'name': 'Bob', 'room_code': h['room_code']}), content_type='application/json').json()
+        h_hdr = {'HTTP_X_PLAYER_TOKEN': h['player_token']}
+
+        r_set = self.client.post(
+            '/api/update-room-settings/',
+            data=json.dumps({'player_id': h['player_id'], 'starting_carrots': 6, 'target_score': 50, 'turn_timer_seconds': 30}),
+            content_type='application/json',
+            **h_hdr,
+        )
+        self.assertEqual(r_set.status_code, 200)
+        self.assertEqual(r_set.json()['starting_carrots'], 6)
+
+        self.client.post('/api/start-game/', data=json.dumps({'player_id': h['player_id']}), content_type='application/json', **h_hdr)
+        room = Room.objects.get(code=h['room_code'])
+        alice_p = Player.objects.get(id=h['player_id'])
+        bob_p = Player.objects.get(id=p2['player_id'])
+        self.assertEqual(alice_p.active_carrot_count(), 6)
+        self.assertEqual(alice_p.peekable_slots, [4, 5])
+
+        # Force high score on Bob >= target_score=50 when round finishes
+        alice_p.carrots = [make_card('A', 'hearts'), make_card('2', 'clubs')]
+        bob_p.carrots = [make_card('10', 'hearts'), make_card('10', 'spades'), make_card('10', 'clubs'), make_card('10', 'diamonds'), make_card('Q', 'hearts')]
+        alice_p.has_claimed_cooked = True
+        alice_p.save()
+        bob_p.save()
+        room.current_turn_index = 0
+        room.save()
+        game_logic.get_next_turn(room)
+
+        sc = self.client.get(f"/api/scores/{h['room_code']}/").json()
+        self.assertTrue(sc['match_over'])
+        self.assertEqual(sc['match_winner_ids'], [alice_p.id])
+        self.assertEqual(len(sc['round_history']), 1)
+
+        # Play again auto-resets the match since match_over is True
+        pa = self.client.post('/api/play-again/', data=json.dumps({'player_id': h['player_id']}), content_type='application/json', **h_hdr).json()
+        self.assertTrue(pa['reset_match'])
+        self.assertEqual(pa['round_number'], 1)
+        alice_p.refresh_from_db()
+        self.assertEqual(alice_p.total_score, 0)
+
+    def test_turn_timer_timeout_auto_plays(self):
+        solo = self.client.post(
+            '/api/create-solo-game/',
+            data=json.dumps({'name': 'Alice', 'num_bots': 1, 'turn_timer_seconds': 20}),
+            content_type='application/json',
+        ).json()
+        headers = {'HTTP_X_PLAYER_TOKEN': solo['player_token']}
+
+        # Before deadline -> no-op
+        r_early = self.client.post('/api/timeout-turn/', data=json.dumps({'player_id': solo['player_id']}), content_type='application/json', **headers)
+        self.assertFalse(r_early.json()['timed_out'])
+
+        # Simulate elapsed timer -> auto-plays full turn and advances turn index
+        room = Room.objects.get(code=solo['room_code'])
+        room.turn_started_at = timezone.now() - timedelta(seconds=25)
+        room.save()
+        r_to = self.client.post('/api/timeout-turn/', data=json.dumps({'player_id': solo['player_id']}), content_type='application/json', **headers)
+        self.assertTrue(r_to.json()['timed_out'])
+        room.refresh_from_db()
+        self.assertEqual(room.current_turn_index, 1)
+
+    def test_cleanup_rooms_command_and_cron_auth_and_rate_limit_and_og(self):
+        old_room = Room.objects.create()
+        Room.objects.filter(pk=old_room.pk).update(updated_at=timezone.now() - timedelta(hours=72))
+        fresh_room = Room.objects.create()
+
+        # Management command deletes only old room
+        out = StringIO()
+        call_command('cleanup_rooms', '--hours=48', stdout=out)
+        self.assertIn('Deleted 1 stale room', out.getvalue())
+        self.assertFalse(Room.objects.filter(pk=old_room.pk).exists())
+        self.assertTrue(Room.objects.filter(pk=fresh_room.pk).exists())
+
+        # Cron endpoint requires valid CRON_SECRET bearer token
+        Room.objects.filter(pk=fresh_room.pk).update(updated_at=timezone.now() - timedelta(hours=72))
+        self.assertEqual(self.client.post('/api/cron/cleanup-rooms/').status_code, 403)
+        with patch.dict(os.environ, {'CRON_SECRET': 'secret-123'}):
+            self.assertEqual(
+                self.client.post('/api/cron/cleanup-rooms/', HTTP_AUTHORIZATION='Bearer wrong').status_code,
+                403,
+            )
+            ok = self.client.post('/api/cron/cleanup-rooms/', HTTP_AUTHORIZATION='Bearer secret-123')
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.json()['deleted_rooms'], 1)
+
+        # Rate limit 429 check
+        with override_settings(RATELIMIT_ENABLED=True):
+            cache.clear()
+            for _ in range(20):
+                self.assertEqual(
+                    self.client.post('/api/create-room/', data=json.dumps({'name': 'Spam'}), content_type='application/json').status_code,
+                    200,
+                )
+            r_429 = self.client.post('/api/create-room/', data=json.dumps({'name': 'Spam'}), content_type='application/json')
+            self.assertEqual(r_429.status_code, 429)
+            self.assertIn('Retry-After', r_429)
+            cache.clear()
+
+        # OG invite tags & favicon redirect
+        home = self.client.get('/')
+        self.assertEqual(home.status_code, 200)
+        self.assertIn('og:title', home.content.decode())
+        invite = self.client.get('/?room=ab34xy')
+        self.assertEqual(invite.status_code, 200)
+        self.assertIn('Join Carrots Table AB34XY', invite.content.decode())
+        fav = self.client.get('/favicon.ico')
+        self.assertEqual(fav.status_code, 302)
+        self.assertIn('favicon.svg', fav['Location'])

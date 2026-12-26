@@ -67,7 +67,7 @@ def _own_slot_knowledge(player):
     return known, unknown
 
 
-def maybe_ai_snap(room, rng=None):
+def maybe_ai_snap(room, rng=None, max_snaps=None):
     """Checks if AI players remember carrots matching the open top discard,
     allowing chained snaps while match_open remains True."""
     if room.state != 'playing' or not room.match_open:
@@ -76,11 +76,15 @@ def maybe_ai_snap(room, rng=None):
     rng = rng or random
     snaps = []
     while room.state == 'playing' and room.match_open:
+        if max_snaps is not None and len(snaps) >= max_snaps:
+            break
         top = room.get_top_discard()
         if top is None:
             break
 
-        ai_players = list(room.players.filter(is_ai=True).order_by('position'))
+        ai_players = list(
+            room.players.filter(is_ai=True, is_spectator=False).order_by('position')
+        )
         rng.shuffle(ai_players)
         snapped_this_pass = False
 
@@ -177,7 +181,7 @@ def _run_power_phase(room, player, cfg):
         return
 
     opponents = [
-        p for p in room.players.all().order_by('position')
+        p for p in game_logic.get_active_players(room)
         if p.id != player.id and p.active_carrot_count() > 0
     ]
 
@@ -266,13 +270,75 @@ def _run_end_turn_phase(room, player, cfg):
         game_logic.end_turn(player)
 
 
+def execute_ai_step(room, expected_player_id=None, expected_phase=None, rng=None):
+    """Executes one single phase of an AI player's turn (or one AI snap if match_open).
+    Safe to call under Room row lock inside transaction.atomic()."""
+    if room.state != 'playing':
+        return {'acted': False, 'reason': 'not_playing'}
+
+    players = game_logic.get_active_players(room)
+    if not players:
+        return {'acted': False, 'reason': 'no_players'}
+
+    current_player = players[room.current_turn_index % len(players)]
+    if expected_player_id is not None and current_player.id != expected_player_id:
+        return {'acted': False, 'reason': 'turn_changed'}
+    if not current_player.is_ai:
+        return {'acted': False, 'reason': 'not_ai_turn'}
+    if expected_phase is not None and room.turn_phase != expected_phase:
+        return {'acted': False, 'reason': 'phase_changed'}
+
+    rng = rng or random
+    cfg = _get_cfg(current_player)
+    step = room.turn_phase
+
+    if room.turn_phase == 'draw':
+        if room.match_open:
+            snaps = maybe_ai_snap(room, rng=rng, max_snaps=1)
+            if snaps:
+                room.refresh_from_db()
+                return {
+                    'acted': True,
+                    'step': 'snap',
+                    'player_id': current_player.id,
+                    'player_name': current_player.name,
+                    'snapped_player_id': snaps[0]['player_id'],
+                    'state': room.state,
+                    'turn_phase': room.turn_phase,
+                }
+        if _should_take_discard(current_player, room.get_top_discard(), cfg):
+            game_logic.draw_from_discard(current_player)
+        else:
+            card, err = game_logic.draw_from_deck(current_player)
+            if err and room.get_top_discard() and current_player.active_carrot_count() > 0:
+                game_logic.draw_from_discard(current_player)
+    elif room.turn_phase == 'action':
+        _run_action_phase(room, current_player, cfg)
+    elif room.turn_phase == 'power':
+        _run_power_phase(room, current_player, cfg)
+    elif room.turn_phase == 'end_turn':
+        _run_end_turn_phase(room, current_player, cfg)
+    else:
+        return {'acted': False, 'reason': 'unknown_phase'}
+
+    room.refresh_from_db()
+    return {
+        'acted': True,
+        'step': step,
+        'player_id': current_player.id,
+        'player_name': current_player.name,
+        'state': room.state,
+        'turn_phase': room.turn_phase,
+    }
+
+
 def execute_ai_turn(room, expected_player_id=None, rng=None):
     """Executes one complete AI player turn (and any eligible AI snap).
     Safe to call under Room row lock inside transaction.atomic()."""
     if room.state != 'playing':
         return {'acted': False, 'reason': 'not_playing'}
 
-    players = list(room.players.all().order_by('position'))
+    players = game_logic.get_active_players(room)
     if not players:
         return {'acted': False, 'reason': 'no_players'}
 

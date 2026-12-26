@@ -13,6 +13,13 @@ ALLOWED_HOSTS = ['localhost', '127.0.0.1', '.vercel.app', 'vercel.app', 'carrots
 
 CSRF_TRUSTED_ORIGINS = ['https://carrots.crazymerlyn.com', 'https://*.vercel.app']
 
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+RATELIMIT_ENABLED = 'test' not in sys.argv
+
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',

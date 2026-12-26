@@ -1,11 +1,13 @@
 import random
 import secrets
-import string
 from django.db import models
 
 
+ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+
 def generate_room_code():
-    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    return ''.join(random.choices(ROOM_CODE_ALPHABET, k=6))
 
 
 def generate_player_token():
@@ -81,7 +83,14 @@ class Room(models.Model):
     match_open = models.BooleanField(default=False)
     round_number = models.IntegerField(default=1)
     action_log = models.JSONField(default=list)
+    state_version = models.PositiveIntegerField(default=1)
+    starting_carrots = models.IntegerField(default=4)
+    target_score = models.IntegerField(default=0)
+    turn_timer_seconds = models.IntegerField(default=0)
+    turn_started_at = models.DateTimeField(null=True, blank=True)
+    round_history = models.JSONField(default=list)
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
 
     def save(self, *args, **kwargs):
         if not self.code:
@@ -89,6 +98,13 @@ class Room(models.Model):
             while Room.objects.filter(code=code).exists():
                 code = generate_room_code()
             self.code = code
+        if not self._state.adding:
+            self.state_version = (self.state_version or 0) + 1
+            if 'update_fields' in kwargs and kwargs['update_fields'] is not None:
+                fields = set(kwargs['update_fields'])
+                fields.add('state_version')
+                fields.add('updated_at')
+                kwargs['update_fields'] = list(fields)
         super().save(*args, **kwargs)
 
     def get_top_discard(self):
@@ -132,6 +148,9 @@ class Player(models.Model):
     is_ai = models.BooleanField(default=False)
     ai_difficulty = models.CharField(max_length=10, choices=AI_DIFFICULTY_CHOICES, default='medium')
     ai_memory = models.JSONField(default=dict)
+    is_host = models.BooleanField(default=False)
+    is_spectator = models.BooleanField(default=False)
+    total_score = models.IntegerField(default=0)
 
     class Meta:
         unique_together = ['room', 'position']

@@ -5,6 +5,20 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Carrots - Card Game</title>
+    <meta name="description" content="{{ og_description|default:'Memory, bluffing & quick snaps for 2–8 players. Play Solo vs AI or challenge friends!' }}">
+    <meta name="theme-color" content="#102a1d">
+    <link rel="icon" href="{% static 'favicon.svg' %}" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="{% static 'img/icon-192.png' %}">
+    <link rel="manifest" href="{% static 'manifest.json' %}">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="{{ og_title|default:'Carrots — Memory & Quick-Snap Card Game' }}">
+    <meta property="og:description" content="{{ og_description|default:'Memory, bluffing & quick snaps for 2–8 players.' }}">
+    <meta property="og:image" content="{{ og_image_url }}">
+    <meta property="og:url" content="{{ canonical_url }}">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="{{ og_title|default:'Carrots — Memory & Quick-Snap Card Game' }}">
+    <meta name="twitter:description" content="{{ og_description|default:'Memory, bluffing & quick snaps for 2–8 players.' }}">
+    <meta name="twitter:image" content="{{ og_image_url }}">
     <link rel="stylesheet" href="{% static 'css/style.css' %}">
 </head>
 <body>
@@ -17,8 +31,11 @@
                 <span class="brand-name">Carrots</span>
             </div>
             <div class="top-bar-actions">
+                <button type="button" id="sound-toggle-btn" onclick="toggleSound()" class="btn ghost small" title="Toggle sound effects">🔊 Sound</button>
+                <button type="button" id="deck-color-btn" onclick="toggleFourColorDeck()" class="btn ghost small" title="Toggle 4-color deck">2-Color</button>
+                <button type="button" id="bot-speed-btn" onclick="cycleBotSpeed()" class="btn ghost small" style="display: none;" title="Cycle AI speed">AI: Normal</button>
                 <button type="button" onclick="openRulesModal()" class="btn ghost small">? Rules</button>
-                <button type="button" id="leave-room-btn" onclick="backToLobby()" class="btn ghost small" style="display: none;">Leave</button>
+                <button type="button" id="leave-room-btn" onclick="leaveRoom()" class="btn ghost small" style="display: none;">Leave</button>
             </div>
         </header>
 
@@ -53,6 +70,21 @@
                             <button type="button" class="seg-btn" data-diff="easy" onclick="selectSoloDifficulty('easy')">Easy</button>
                             <button type="button" class="seg-btn active" data-diff="medium" onclick="selectSoloDifficulty('medium')">Medium</button>
                             <button type="button" class="seg-btn" data-diff="hard" onclick="selectSoloDifficulty('hard')">Hard</button>
+                        </div>
+                    </div>
+                    <div class="solo-option">
+                        <span class="field-label">Starting Carrots</span>
+                        <div id="solo-carrots-group" class="seg-group cols-2">
+                            <button type="button" class="seg-btn active" data-carrots="4" onclick="selectSoloCarrots(4)">4 Carrots</button>
+                            <button type="button" class="seg-btn" data-carrots="6" onclick="selectSoloCarrots(6)">6 Carrots</button>
+                        </div>
+                    </div>
+                    <div class="solo-option">
+                        <span class="field-label">Match Mode</span>
+                        <div id="solo-target-group" class="seg-group">
+                            <button type="button" class="seg-btn active" data-target="0" onclick="selectSoloTarget(0)">Single Round</button>
+                            <button type="button" class="seg-btn" data-target="50" onclick="selectSoloTarget(50)">To 50 pts</button>
+                            <button type="button" class="seg-btn" data-target="100" onclick="selectSoloTarget(100)">To 100 pts</button>
                         </div>
                     </div>
                     <button type="button" onclick="createSoloGame()" class="btn primary full-width">Play Solo vs AI</button>
@@ -110,6 +142,34 @@
                     <button type="button" id="add-bot-btn" onclick="addBot()" class="btn ghost small">+ Add AI Bot</button>
                 </div>
 
+                <div id="room-settings-panel" class="room-settings-panel" style="display: none;">
+                    <div class="room-setting-row">
+                        <label for="setting-carrots">Carrots</label>
+                        <select id="setting-carrots" class="bot-select" onchange="updateRoomSettings()">
+                            <option value="4" selected>4 Carrots</option>
+                            <option value="6">6 Carrots</option>
+                        </select>
+                    </div>
+                    <div class="room-setting-row">
+                        <label for="setting-target">Match</label>
+                        <select id="setting-target" class="bot-select" onchange="updateRoomSettings()">
+                            <option value="0" selected>Single Round</option>
+                            <option value="50">To 50 pts</option>
+                            <option value="100">To 100 pts</option>
+                        </select>
+                    </div>
+                    <div class="room-setting-row">
+                        <label for="setting-timer">Turn Timer</label>
+                        <select id="setting-timer" class="bot-select" onchange="updateRoomSettings()">
+                            <option value="0" selected>Off</option>
+                            <option value="20">20 sec</option>
+                            <option value="30">30 sec</option>
+                            <option value="45">45 sec</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="room-settings-summary" class="room-settings-summary" style="display: none;"></div>
+
                 <div class="waiting-actions">
                     <button type="button" id="start-btn" onclick="startGame()" class="btn primary" style="display: none;">Start Game</button>
                     <p id="waiting-msg" class="waiting-msg">Waiting for host to start the game...</p>
@@ -125,12 +185,15 @@
                         Room <strong id="game-room-code"></strong>
                     </button>
                     <span class="pill">Round <strong id="round-number">1</strong></span>
+                    <span class="pill" id="match-target-pill" style="display: none;">Goal <strong id="match-target-val"></strong></span>
                     <span class="pill">Deck <strong id="deck-count">0</strong></span>
+                    <span class="pill timer-pill" id="turn-timer-pill" style="display: none;">⏱️ <strong id="turn-timer-val"></strong></span>
                 </div>
                 <div id="turn-indicator" class="turn-indicator"></div>
             </div>
 
             <div id="cooked-banner" class="cooked-banner" style="display: none;"></div>
+            <div id="spectator-banner" class="spectator-banner" style="display: none;"></div>
             <div id="phase-banner" class="phase-banner"></div>
 
             <div class="game-board">
@@ -156,13 +219,17 @@
                         <div id="action-buttons" class="action-buttons"></div>
                     </div>
 
-                    <div class="activity-panel card-panel">
-                        <div class="activity-title">Table Feed</div>
+                    <div class="activity-panel card-panel collapsed-mobile" id="activity-panel">
+                        <div class="activity-header">
+                            <span class="activity-title">Table Feed</span>
+                            <span id="feed-latest-preview" class="feed-latest-preview"></span>
+                            <button type="button" id="feed-toggle-btn" class="btn ghost small feed-toggle-btn" onclick="toggleMobileFeed()">Show</button>
+                        </div>
                         <ul id="action-log" class="action-log"></ul>
                     </div>
                 </div>
 
-                <div class="my-area card-panel">
+                <div class="my-area card-panel" id="my-area">
                     <div class="my-area-header">
                         <h3>Your Carrots <span id="my-score-hint" class="muted-tag"></span></h3>
                         <button type="button" id="ack-peek-btn" onclick="acknowledgePeek()" class="btn ghost small" style="display: none;">Hide Bottom 2</button>
@@ -179,22 +246,24 @@
             <div class="gameover-card card-panel">
                 <h2 id="gameover-title">Game Over!</h2>
                 <p id="gameover-subtitle" class="gameover-subtitle"></p>
+                <div id="match-banner" class="match-banner" style="display: none;"></div>
                 <div id="final-scores" class="scores-list"></div>
+                <div id="round-history" class="round-history" style="display: none;"></div>
                 <div class="gameover-actions">
                     <button type="button" id="play-again-btn" onclick="playAgain()" class="btn primary" style="display: none;">Play Next Round</button>
                     <p id="play-again-wait-msg" class="waiting-msg" style="display: none;">Waiting for host to start the next round...</p>
-                    <button type="button" onclick="backToLobby()" class="btn secondary">Back to Lobby</button>
+                    <button type="button" onclick="leaveRoom()" class="btn secondary">Leave Table</button>
                 </div>
             </div>
         </section>
     </div>
 
     <!-- Rules Modal -->
-    <div id="rules-modal" class="modal" style="display: none;">
+    <div id="rules-modal" class="modal" style="display: none;" onclick="if (event.target === this) closeRulesModal()">
         <div class="modal-content rules-modal-content">
             <h3>Carrots — Rules &amp; Scoring</h3>
             <div class="rules-body">
-                <p><strong>Setup:</strong> Each player gets 4 face-down carrots in a 2×2 grid and may memorize their bottom 2 cards (#3 and #4). One card starts face-up on the discard pile.</p>
+                <p><strong>Setup:</strong> Each player gets 4 face-down carrots (or 6 if configured) and may memorize their bottom 2 cards. One card starts face-up on the discard pile.</p>
                 <p><strong>Your Turn:</strong> Draw from the <strong>Deck</strong> or take the top <strong>Discard</strong> card. Replace one of your carrots face-down (discarding the old one), or if you drew from the deck, you may discard it directly.</p>
                 <p><strong>Powers (on discard):</strong></p>
                 <ul>
@@ -210,6 +279,17 @@
                     <span>J / Q / Black K = <strong>10</strong></span>
                     <span class="red-king-badge">Red K (♥/♦) = <strong>-1</strong></span>
                 </div>
+                <p><strong>Keyboard Shortcuts (Desktop):</strong></p>
+                <div class="shortcuts-grid">
+                    <span><kbd>D</kbd> Draw Deck</span>
+                    <span><kbd>F</kbd> Draw Discard</span>
+                    <span><kbd>X</kbd> Discard Card</span>
+                    <span><kbd>S</kbd> Snap Match</span>
+                    <span><kbd>E</kbd> End Turn</span>
+                    <span><kbd>C</kbd> Call Cooked</span>
+                    <span><kbd>1–8</kbd> Pick Carrot</span>
+                    <span><kbd>?</kbd> Open Rules</span>
+                </div>
             </div>
             <div class="modal-actions">
                 <button type="button" onclick="closeRulesModal()" class="btn primary">Close</button>
@@ -217,6 +297,12 @@
         </div>
     </div>
 
+    {% if not debug %}
+    <script>
+        window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
+    </script>
+    <script defer src="/_vercel/insights/script.js"></script>
+    {% endif %}
     <script src="{% static 'js/game.js' %}"></script>
 </body>
 </html>

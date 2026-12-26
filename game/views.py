@@ -1,14 +1,111 @@
 import json
+import os
+import random
+import re
 import secrets
 
+from django.conf import settings
+from django.contrib.staticfiles.storage import staticfiles_storage
+from django.core.cache import cache
 from django.db import transaction
-from django.http import JsonResponse
+from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
+from django.shortcuts import render
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from .models import Room, Player
 from . import game_logic
 from . import ai_player
+
+
+def _client_ip(request):
+    xff = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    if xff:
+        return xff.split(',')[0].strip()
+    return request.META.get('REMOTE_ADDR', 'unknown')
+
+
+def _check_rate_limit(request, bucket, limit, window_seconds=60):
+    if not getattr(settings, 'RATELIMIT_ENABLED', True):
+        return None
+    key = f"rl:{bucket}:{_client_ip(request)}"
+    if cache.add(key, 1, timeout=window_seconds):
+        count = 1
+    else:
+        try:
+            count = cache.incr(key)
+        except ValueError:
+            cache.set(key, 1, timeout=window_seconds)
+            count = 1
+    if count > limit:
+        resp = json_error("Too many requests. Please wait a moment and try again.", status=429)
+        resp['Retry-After'] = str(window_seconds)
+        return resp
+    return None
+
+
+def _maybe_cleanup_stale_rooms():
+    if random.random() < 0.10:
+        try:
+            game_logic.cleanup_stale_rooms(48)
+        except Exception:
+            pass
+
+
+def _parse_room_settings(data, room=None):
+    starting_carrots = room.starting_carrots if room else 4
+    target_score = room.target_score if room else 0
+    turn_timer_seconds = room.turn_timer_seconds if room else 0
+
+    if 'starting_carrots' in data and data['starting_carrots'] is not None:
+        val = _parse_int(data['starting_carrots'])
+        if val not in game_logic.VALID_STARTING_CARROTS:
+            return None, json_error("Starting carrots must be 4 or 6")
+        starting_carrots = val
+
+    if 'target_score' in data and data['target_score'] is not None:
+        val = _parse_int(data['target_score'])
+        if val not in game_logic.VALID_TARGET_SCORES:
+            return None, json_error("Target score must be 0, 50, or 100")
+        target_score = val
+
+    if 'turn_timer_seconds' in data and data['turn_timer_seconds'] is not None:
+        val = _parse_int(data['turn_timer_seconds'])
+        if val not in game_logic.VALID_TURN_TIMERS:
+            return None, json_error("Turn timer must be 0, 20, 30, or 45 seconds")
+        turn_timer_seconds = val
+
+    return {
+        'starting_carrots': starting_carrots,
+        'target_score': target_score,
+        'turn_timer_seconds': turn_timer_seconds,
+    }, None
+
+
+def index(request):
+    raw_room = request.GET.get('room', '')
+    invite_room_code = re.sub(r'[^A-Z0-9]', '', raw_room.upper())[:6]
+    if invite_room_code:
+        og_title = f"Join Carrots Table {invite_room_code}"
+        og_description = "You're invited to play Carrots — memory, bluffing & quick snaps for 2–8 players!"
+    else:
+        og_title = "Carrots — Memory & Quick-Snap Card Game"
+        og_description = "Memory, bluffing & quick snaps for 2–8 players. Play Solo vs AI or challenge friends!"
+
+    context = {
+        'invite_room_code': invite_room_code,
+        'og_title': og_title,
+        'og_description': og_description,
+        'canonical_url': request.build_absolute_uri('/'),
+        'og_image_url': request.build_absolute_uri(staticfiles_storage.url('img/og-preview.png')),
+        'debug': settings.DEBUG,
+    }
+    return render(request, 'index.html', context)
+
+
+def favicon_redirect(request):
+    return HttpResponseRedirect(staticfiles_storage.url('favicon.svg'))
 
 
 def json_error(message, status=400):
@@ -44,6 +141,9 @@ def _get_authenticated_player(request, data=None, lock_room=False):
     except Player.DoesNotExist:
         return None, json_error("Player not found")
 
+    if player.is_ai:
+        return None, json_error("Seat has been taken over by AI", status=403)
+
     if player.token:
         provided = _get_provided_token(request, data) or ''
         if not secrets.compare_digest(player.token, provided):
@@ -52,6 +152,8 @@ def _get_authenticated_player(request, data=None, lock_room=False):
     if lock_room:
         Room.objects.select_for_update().get(pk=player.room_id)
         player = Player.objects.select_related('room').get(id=player_id)
+        if player.is_ai:
+            return None, json_error("Seat has been taken over by AI", status=403)
 
     return player, None
 
@@ -59,6 +161,10 @@ def _get_authenticated_player(request, data=None, lock_room=False):
 @csrf_exempt
 @require_http_methods(["POST"])
 def create_room(request):
+    rl_resp = _check_rate_limit(request, 'create_room', limit=20, window_seconds=60)
+    if rl_resp:
+        return rl_resp
+
     try:
         data = json.loads(request.body)
     except json.JSONDecodeError:
@@ -68,11 +174,18 @@ def create_room(request):
     if not player_name:
         return json_error("Name is required")
 
-    room = Room.objects.create()
+    room_settings, err_resp = _parse_room_settings(data)
+    if err_resp:
+        return err_resp
+
+    _maybe_cleanup_stale_rooms()
+
+    room = Room.objects.create(**room_settings)
     player = Player.objects.create(
         room=room,
         name=player_name,
         position=0,
+        is_host=True,
     )
 
     return JsonResponse({
@@ -80,12 +193,17 @@ def create_room(request):
         'player_id': player.id,
         'player_token': player.token,
         'position': player.position,
+        'is_host': True,
     })
 
 
 @csrf_exempt
 @require_http_methods(["POST"])
 def create_solo_game(request):
+    rl_resp = _check_rate_limit(request, 'create_solo', limit=20, window_seconds=60)
+    if rl_resp:
+        return rl_resp
+
     try:
         data = json.loads(request.body)
     except json.JSONDecodeError:
@@ -104,13 +222,20 @@ def create_solo_game(request):
     if difficulty not in ('easy', 'medium', 'hard'):
         return json_error("Difficulty must be easy, medium, or hard")
 
+    room_settings, err_resp = _parse_room_settings(data)
+    if err_resp:
+        return err_resp
+
+    _maybe_cleanup_stale_rooms()
+
     with transaction.atomic():
-        room = Room.objects.create()
+        room = Room.objects.create(**room_settings)
         host = Player.objects.create(
             room=room,
             name=player_name,
             position=0,
             is_ai=False,
+            is_host=True,
         )
         for pos in range(1, num_bots + 1):
             Player.objects.create(
@@ -127,6 +252,7 @@ def create_solo_game(request):
         'player_id': host.id,
         'player_token': host.token,
         'position': host.position,
+        'is_host': True,
     })
 
 
@@ -151,20 +277,24 @@ def add_bot(request):
         if room.state != 'waiting':
             return json_error("Can only add bots in the waiting room")
 
-        if player.position != 0:
+        if not game_logic.is_player_host(room, player):
             return json_error("Only the host can add bots")
 
         existing_count = room.players.count()
         if existing_count >= 8:
             return json_error("Room is full")
 
+        max_pos = room.players.order_by('-position').values_list('position', flat=True).first()
+        next_position = 0 if max_pos is None else max_pos + 1
+
         bot = Player.objects.create(
             room=room,
             name=ai_player.pick_bot_name(room),
-            position=existing_count,
+            position=next_position,
             is_ai=True,
             ai_difficulty=difficulty,
         )
+        room.save(update_fields=['state_version', 'updated_at'])
 
     return JsonResponse({
         'bot_id': bot.id,
@@ -195,7 +325,7 @@ def remove_bot(request):
         if room.state != 'waiting':
             return json_error("Can only remove bots in the waiting room")
 
-        if player.position != 0:
+        if not game_logic.is_player_host(room, player):
             return json_error("Only the host can remove bots")
 
         try:
@@ -207,10 +337,8 @@ def remove_bot(request):
             return json_error("Cannot remove a human player")
 
         bot.delete()
-        for idx, remaining in enumerate(room.players.all().order_by('position')):
-            if remaining.position != idx:
-                remaining.position = idx
-                remaining.save(update_fields=['position'])
+        game_logic._repack_positions(room.players.all())
+        room.save(update_fields=['state_version', 'updated_at'])
 
     return JsonResponse({'status': 'bot removed'})
 
@@ -225,16 +353,27 @@ def ai_step(request):
 
     raw_expected = data.get('expected_player_id')
     expected_player_id = _parse_int(raw_expected) if raw_expected is not None else None
+    expected_phase = data.get('expected_phase')
+    if expected_phase is not None:
+        expected_phase = str(expected_phase).strip()
+    mode = str(data.get('mode', 'step')).strip().lower()
 
     with transaction.atomic():
         player, err_resp = _get_authenticated_player(request, data, lock_room=True)
         if err_resp:
             return err_resp
 
-        result = ai_player.execute_ai_turn(
-            player.room,
-            expected_player_id=expected_player_id,
-        )
+        if mode == 'turn':
+            result = ai_player.execute_ai_turn(
+                player.room,
+                expected_player_id=expected_player_id,
+            )
+        else:
+            result = ai_player.execute_ai_step(
+                player.room,
+                expected_player_id=expected_player_id,
+                expected_phase=expected_phase,
+            )
 
     return JsonResponse(result)
 
@@ -242,6 +381,10 @@ def ai_step(request):
 @csrf_exempt
 @require_http_methods(["POST"])
 def join_room(request):
+    rl_resp = _check_rate_limit(request, 'join_room', limit=40, window_seconds=60)
+    if rl_resp:
+        return rl_resp
+
     try:
         data = json.loads(request.body)
     except json.JSONDecodeError:
@@ -259,25 +402,166 @@ def join_room(request):
         except Room.DoesNotExist:
             return json_error("Room not found")
 
-        if room.state != 'waiting':
-            return json_error("Game already in progress")
-
         existing_count = room.players.count()
         if existing_count >= 8:
             return json_error("Room is full")
 
+        max_pos = room.players.order_by('-position').values_list('position', flat=True).first()
+        next_position = 0 if max_pos is None else max_pos + 1
+
+        is_spectator = (room.state != 'waiting')
         player = Player.objects.create(
             room=room,
             name=player_name,
-            position=existing_count,
+            position=next_position,
+            is_host=False,
+            is_spectator=is_spectator,
         )
+        if room.state == 'playing':
+            game_logic._append_log(room, 'spectator', f"👀 {player_name} joined as a spectator.")
+        room.save()
 
     return JsonResponse({
         'room_code': room.code,
         'player_id': player.id,
         'player_token': player.token,
         'position': player.position,
+        'is_host': False,
+        'is_spectator': is_spectator,
     })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def leave_room_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        result = game_logic.leave_room(player)
+
+    return JsonResponse(result)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def kick_player_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    target_id = _parse_int(data.get('target_player_id'))
+    if target_id is None:
+        return json_error("Target player ID required")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        ok, err = game_logic.kick_player(player, target_id)
+        if not ok:
+            return json_error(err)
+
+    return JsonResponse({'status': 'kicked'})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def takeover_bot_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    target_id = _parse_int(data.get('target_player_id'))
+    if target_id is None:
+        return json_error("Target player ID required")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        target, err = game_logic.convert_player_to_bot(player, target_id)
+        if err:
+            return json_error(err)
+
+    return JsonResponse({'status': 'taken over', 'player_id': target.id, 'name': target.name})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def update_room_settings(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        room = player.room
+        if room.state != 'waiting':
+            return json_error("Settings can only be changed in the waiting room")
+
+        if not game_logic.is_player_host(room, player):
+            return json_error("Only the host can change room settings")
+
+        parsed, parse_err = _parse_room_settings(data, room=room)
+        if parse_err:
+            return parse_err
+
+        room.starting_carrots = parsed['starting_carrots']
+        room.target_score = parsed['target_score']
+        room.turn_timer_seconds = parsed['turn_timer_seconds']
+        room.save()
+
+    return JsonResponse({
+        'starting_carrots': room.starting_carrots,
+        'target_score': room.target_score,
+        'turn_timer_seconds': room.turn_timer_seconds,
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def timeout_turn_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        result = game_logic.auto_play_timed_out_turn(player.room)
+
+    return JsonResponse(result)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def cron_cleanup_rooms(request):
+    expected = os.environ.get('CRON_SECRET', '')
+    auth_header = request.headers.get('Authorization', '')
+    provided = auth_header[7:].strip() if auth_header.startswith('Bearer ') else ''
+    if not expected or not secrets.compare_digest(expected, provided):
+        return json_error("Forbidden", status=403)
+
+    deleted = game_logic.cleanup_stale_rooms(48)
+    return JsonResponse({'deleted_rooms': deleted})
 
 
 @csrf_exempt
@@ -300,7 +584,7 @@ def start_game(request):
         if room.players.count() < 2:
             return json_error("Need at least 2 players")
 
-        if player.position != 0:
+        if not game_logic.is_player_host(room, player):
             return json_error("Only the host can start the game")
 
         game_logic.start_game(room, increment_round=False)
@@ -328,12 +612,17 @@ def play_again(request):
         if room.players.count() < 2:
             return json_error("Need at least 2 players")
 
-        if player.position != 0:
+        if not game_logic.is_player_host(room, player):
             return json_error("Only the host can start a new round")
 
-        game_logic.start_game(room, increment_round=True)
+        reset_match = bool(data.get('reset_match')) or game_logic.get_match_summary(room)['match_over']
+        game_logic.start_game(room, increment_round=not reset_match, reset_match=reset_match)
 
-    return JsonResponse({'status': 'New round started', 'round_number': room.round_number})
+    return JsonResponse({
+        'status': 'New round started',
+        'round_number': room.round_number,
+        'reset_match': reset_match,
+    })
 
 
 @csrf_exempt
@@ -344,7 +633,7 @@ def game_state(request, room_code):
     try:
         room = Room.objects.get(code=room_code)
     except Room.DoesNotExist:
-        return json_error("Room not found")
+        return json_error("Room not found", status=404)
 
     authed_player_id = None
     raw_player_id = request.GET.get('player_id')
@@ -354,19 +643,31 @@ def game_state(request, room_code):
             try:
                 viewer = Player.objects.get(id=parsed_id, room=room)
             except Player.DoesNotExist:
-                return json_error("Player not found")
+                return json_error("Player not found", status=404)
+            if viewer.is_ai:
+                return json_error("Seat has been taken over by AI", status=403)
             if viewer.token:
                 provided = _get_provided_token(request) or ''
                 if not secrets.compare_digest(viewer.token, provided):
                     return json_error("Invalid player token", status=403)
             authed_player_id = viewer.id
 
+    etag = f'W/"r{room.id}-v{room.state_version}-p{authed_player_id or 0}"'
+    inm = request.headers.get('If-None-Match', '')
+    if inm and any(tag.strip() == etag for tag in inm.split(',')):
+        resp = HttpResponse(status=304)
+        resp['ETag'] = etag
+        resp['Cache-Control'] = 'no-cache'
+        return resp
+
     players_list = list(room.players.all().order_by('position'))
+    active_players = [p for p in players_list if not p.is_spectator]
+    host_player = game_logic.get_host_player(room)
     cooked_by_id = None
     players_data = []
 
     for player in players_list:
-        if player.has_claimed_cooked:
+        if player.has_claimed_cooked and not player.is_spectator:
             cooked_by_id = player.id
 
         is_owner = (authed_player_id is not None and authed_player_id == player.id)
@@ -392,8 +693,11 @@ def game_state(request, room_code):
             'hand_count': len(player.hand),
             'has_claimed_cooked': player.has_claimed_cooked,
             'wins': player.wins or 0,
+            'total_score': player.total_score or 0,
             'is_ai': player.is_ai,
             'ai_difficulty': player.ai_difficulty if player.is_ai else None,
+            'is_host': bool(host_player and player.id == host_player.id),
+            'is_spectator': player.is_spectator,
         }
         if is_owner:
             player_data['hand'] = player.hand
@@ -401,15 +705,22 @@ def game_state(request, room_code):
 
     current_player = None
     is_final_turn = False
-    if players_list and room.state == 'playing':
-        cur_p = players_list[room.current_turn_index % len(players_list)]
+    if active_players and room.state == 'playing':
+        cur_p = active_players[room.current_turn_index % len(active_players)]
         current_player = cur_p.id
         is_final_turn = cur_p.has_claimed_cooked
 
-    return JsonResponse({
+    response = JsonResponse({
         'room_code': room.code,
         'state': room.state,
+        'state_version': room.state_version,
         'round_number': room.round_number,
+        'starting_carrots': room.starting_carrots,
+        'target_score': room.target_score,
+        'turn_timer_seconds': room.turn_timer_seconds,
+        'turn_started_at': room.turn_started_at.isoformat() if room.turn_started_at else None,
+        'server_time': timezone.now().isoformat(),
+        'host_player_id': host_player.id if host_player else None,
         'turn_phase': room.turn_phase,
         'drawn_source': room.drawn_source or None,
         'pending_power': room.pending_power or None,
@@ -423,6 +734,9 @@ def game_state(request, room_code):
         'action_log': list(room.action_log or []),
         'players': players_data,
     })
+    response['ETag'] = etag
+    response['Cache-Control'] = 'no-cache'
+    return response
 
 
 @csrf_exempt
@@ -439,6 +753,7 @@ def acknowledge_peek(request):
             return err_resp
 
         game_logic.acknowledge_peek(player)
+        player.room.save(update_fields=['state_version', 'updated_at'])
 
     return JsonResponse({'status': 'ok'})
 
@@ -690,13 +1005,18 @@ def scores(request, room_code):
     try:
         room = Room.objects.get(code=room_code)
     except Room.DoesNotExist:
-        return json_error("Room not found")
+        return json_error("Room not found", status=404)
 
     scores_data = game_logic.calculate_scores(room)
+    summary = game_logic.get_match_summary(room)
 
     return JsonResponse({
         'room_code': room.code,
         'state': room.state,
         'round_number': room.round_number,
         'scores': scores_data,
+        'target_score': summary['target_score'],
+        'match_over': summary['match_over'],
+        'match_winner_ids': summary['match_winner_ids'],
+        'round_history': summary['round_history'],
     })

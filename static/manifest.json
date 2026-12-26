@@ -1,0 +1,21 @@
+{
+  "name": "Carrots — Card Game",
+  "short_name": "Carrots",
+  "description": "Memory, bluffing & quick snaps for 2–8 players. Play Solo vs AI or challenge friends.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#102a1d",
+  "theme_color": "#102a1d",
+  "icons": [
+    {
+      "src": "/static/img/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/img/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
