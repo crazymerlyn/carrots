@@ -1,112 +1,195 @@
+{% load static %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Carrots - Card Game</title>
-    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}">
 </head>
 <body>
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
     <div id="app">
+        <header class="top-bar">
+            <div class="brand">
+                <span class="brand-icon" aria-hidden="true">🥕</span>
+                <span class="brand-name">Carrots</span>
+            </div>
+            <div class="top-bar-actions">
+                <button type="button" onclick="openRulesModal()" class="btn ghost small">? Rules</button>
+                <button type="button" id="leave-room-btn" onclick="backToLobby()" class="btn ghost small" style="display: none;">Leave</button>
+            </div>
+        </header>
+
         <!-- Lobby Screen -->
-        <div id="lobby-screen" class="screen active">
-            <h1>Carrots</h1>
-            <p class="subtitle">A card game for 2+ players</p>
-            
-            <div class="lobby-form">
-                <input type="text" id="player-name" placeholder="Your name" maxlength="20">
-                
+        <section id="lobby-screen" class="screen active">
+            <div class="hero">
+                <h1>Carrots</h1>
+                <p class="subtitle">Memory, bluffing &amp; quick snaps for 2–8 players</p>
+            </div>
+
+            <div class="lobby-form card-panel">
+                <label class="field-label" for="player-name">Player Name</label>
+                <input type="text" id="player-name" placeholder="Enter your name" maxlength="20" autocomplete="off">
+
                 <div class="button-group">
-                    <button onclick="createRoom()" class="btn primary">Create Room</button>
-                    <div class="divider">or</div>
-                    <input type="text" id="room-code-input" placeholder="Room code" maxlength="6" style="text-transform: uppercase;">
-                    <button onclick="joinRoom()" class="btn secondary">Join Room</button>
+                    <button type="button" onclick="createRoom()" class="btn primary">Create New Room</button>
+                    <div class="divider"><span>or join an existing table</span></div>
+                    <div class="join-row">
+                        <input type="text" id="room-code-input" placeholder="ROOM CODE" maxlength="6" autocomplete="off" style="text-transform: uppercase;">
+                        <button type="button" onclick="joinRoom()" class="btn secondary">Join</button>
+                    </div>
                 </div>
             </div>
-        </div>
+
+            <div class="quick-rules card-panel">
+                <h3>How to Play</h3>
+                <ul>
+                    <li>Start with <strong>4 face-down carrots</strong>; memorize your bottom 2.</li>
+                    <li>On your turn, draw from the <strong>Deck</strong> or <strong>Discard</strong> and swap with one of your carrots (or discard a deck card).</li>
+                    <li>Discarding <strong>7</strong> peeks yours, <strong>8</strong> peeks an opponent's, and <strong>9</strong> blind-swaps any two carrots.</li>
+                    <li><strong>Snap Match:</strong> Anyone can flip a matching-rank carrot onto a fresh discard. Wrong guesses add 2 penalty carrots!</li>
+                    <li>Call <strong>Cooked!</strong> at the end of your turn for one final round. Lowest score wins (Red Kings = <strong>-1</strong>).</li>
+                </ul>
+            </div>
+        </section>
 
         <!-- Waiting Room Screen -->
-        <div id="waiting-screen" class="screen">
-            <h2>Waiting Room</h2>
-            <div class="room-code-display">
-                Room Code: <span id="room-code-display"></span>
+        <section id="waiting-screen" class="screen">
+            <div class="waiting-card card-panel">
+                <h2>Waiting Room</h2>
+                <div class="room-code-display">
+                    <div class="room-code-label">Room Code</div>
+                    <div class="room-code-value" id="room-code-display"></div>
+                    <div class="copy-actions">
+                        <button type="button" onclick="copyRoomCode()" class="btn ghost small">Copy Code</button>
+                        <button type="button" onclick="copyInviteLink()" class="btn ghost small">Copy Invite Link</button>
+                    </div>
+                </div>
+
+                <div class="players-header">
+                    <span>Players at Table</span>
+                    <span id="player-count-badge" class="badge">0 / 8</span>
+                </div>
+                <div id="players-list" class="players-list"></div>
+
+                <div class="waiting-actions">
+                    <button type="button" id="start-btn" onclick="startGame()" class="btn primary" style="display: none;">Start Game</button>
+                    <p id="waiting-msg" class="waiting-msg">Waiting for host to start the game...</p>
+                </div>
             </div>
-            <p>Share this code with friends to join</p>
-            
-            <div id="players-list" class="players-list"></div>
-            
-            <button id="start-btn" onclick="startGame()" class="btn primary" style="display: none;">Start Game</button>
-            <p id="waiting-msg" class="waiting-msg">Waiting for host to start...</p>
-        </div>
+        </section>
 
         <!-- Game Screen -->
-        <div id="game-screen" class="screen">
-            <div class="game-header">
+        <section id="game-screen" class="screen">
+            <div class="game-header card-panel">
                 <div class="game-info">
-                    <span>Room: <span id="game-room-code"></span></span>
-                    <span>Deck: <span id="deck-count"></span></span>
+                    <button type="button" class="pill clickable" onclick="copyRoomCode()" title="Copy room code">
+                        Room <strong id="game-room-code"></strong>
+                    </button>
+                    <span class="pill">Round <strong id="round-number">1</strong></span>
+                    <span class="pill">Deck <strong id="deck-count">0</strong></span>
                 </div>
                 <div id="turn-indicator" class="turn-indicator"></div>
             </div>
 
+            <div id="cooked-banner" class="cooked-banner" style="display: none;"></div>
+            <div id="phase-banner" class="phase-banner"></div>
+
             <div class="game-board">
                 <div id="opponents-area" class="opponents-area"></div>
-                
-                <div class="center-area">
-                    <div class="deck-area">
-                        <div class="card deck-card" id="deck-pile" onclick="drawFromDeck()">
-                            <span>Draw</span>
+
+                <div class="table-middle">
+                    <div class="center-area card-panel">
+                        <div class="deck-area">
+                            <div class="pile-slot">
+                                <span class="pile-label">Deck</span>
+                                <div class="card card-back deck-card" id="deck-pile" onclick="drawFromDeck()">
+                                    <span class="deck-badge" id="deck-pile-count">0</span>
+                                </div>
+                            </div>
+                            <div class="pile-slot">
+                                <span class="pile-label">Discard</span>
+                                <div class="card discard-card empty-slot" id="discard-pile" onclick="drawFromDiscard()">
+                                    <span>Empty</span>
+                                </div>
+                            </div>
                         </div>
-                        <div class="card discard-card" id="discard-pile" onclick="drawFromDiscard()">
-                            <span id="discard-card-display">Empty</span>
-                        </div>
+
+                        <div id="action-buttons" class="action-buttons"></div>
                     </div>
-                    
-                    <div class="action-buttons">
-                        <button id="discard-btn" onclick="discardCard()" class="btn small" disabled>Discard</button>
-                        <button id="cooked-btn" onclick="claimCooked()" class="btn small warning" disabled>Cooked!</button>
+
+                    <div class="activity-panel card-panel">
+                        <div class="activity-title">Table Feed</div>
+                        <ul id="action-log" class="action-log"></ul>
                     </div>
                 </div>
 
-                <div class="my-area">
-                    <h3>Your Carrots</h3>
+                <div class="my-area card-panel">
+                    <div class="my-area-header">
+                        <h3>Your Carrots <span id="my-score-hint" class="muted-tag"></span></h3>
+                        <button type="button" id="ack-peek-btn" onclick="acknowledgePeek()" class="btn ghost small" style="display: none;">Hide Bottom 2</button>
+                    </div>
+
+                    <div id="drawn-tray" class="drawn-tray" style="display: none;"></div>
                     <div id="my-carrots" class="carrots-grid"></div>
-                    <div id="my-hand" class="hand-area"></div>
                 </div>
             </div>
 
-            <!-- Power Modal -->
+            <!-- Power / Reveal Modal -->
             <div id="power-modal" class="modal" style="display: none;">
                 <div class="modal-content">
                     <h3 id="power-modal-title"></h3>
                     <div id="power-modal-body"></div>
-                    <div class="modal-actions">
-                        <button onclick="cancelPower()" class="btn secondary">Cancel</button>
-                    </div>
+                    <div id="power-modal-actions" class="modal-actions"></div>
                 </div>
             </div>
-
-            <!-- Match Modal -->
-            <div id="match-modal" class="modal" style="display: none;">
-                <div class="modal-content">
-                    <h3>Try to Match</h3>
-                    <p>Select a carrot to try to match with the discard pile</p>
-                    <div id="match-targets"></div>
-                    <div class="modal-actions">
-                        <button onclick="cancelMatch()" class="btn secondary">Cancel</button>
-                    </div>
-                </div>
-            </div>
-        </div>
+        </section>
 
         <!-- Game Over Screen -->
-        <div id="gameover-screen" class="screen">
-            <h2>Game Over!</h2>
-            <div id="final-scores" class="scores-list"></div>
-            <button onclick="backToLobby()" class="btn primary">Play Again</button>
+        <section id="gameover-screen" class="screen">
+            <div class="gameover-card card-panel">
+                <h2 id="gameover-title">Game Over!</h2>
+                <p id="gameover-subtitle" class="gameover-subtitle"></p>
+                <div id="final-scores" class="scores-list"></div>
+                <div class="gameover-actions">
+                    <button type="button" id="play-again-btn" onclick="playAgain()" class="btn primary" style="display: none;">Play Next Round</button>
+                    <p id="play-again-wait-msg" class="waiting-msg" style="display: none;">Waiting for host to start the next round...</p>
+                    <button type="button" onclick="backToLobby()" class="btn secondary">Back to Lobby</button>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- Rules Modal -->
+    <div id="rules-modal" class="modal" style="display: none;">
+        <div class="modal-content rules-modal-content">
+            <h3>Carrots — Rules &amp; Scoring</h3>
+            <div class="rules-body">
+                <p><strong>Setup:</strong> Each player gets 4 face-down carrots in a 2×2 grid and may memorize their bottom 2 cards (#3 and #4). One card starts face-up on the discard pile.</p>
+                <p><strong>Your Turn:</strong> Draw from the <strong>Deck</strong> or take the top <strong>Discard</strong> card. Replace one of your carrots face-down (discarding the old one), or if you drew from the deck, you may discard it directly.</p>
+                <p><strong>Powers (on discard):</strong></p>
+                <ul>
+                    <li><strong>7:</strong> Privately peek at one of your own carrots.</li>
+                    <li><strong>8:</strong> Privately peek at one of an opponent's carrots.</li>
+                    <li><strong>9:</strong> Blind-swap any two carrots on the table.</li>
+                </ul>
+                <p><strong>Snap Matching:</strong> Whenever a card is discarded on a turn, any player can click <strong>Snap Match</strong> and flip one of their own carrots. If its rank matches the top discard, it's discarded! If wrong, you draw 2 face-down penalty carrots.</p>
+                <p><strong>Cooked &amp; Scoring:</strong> At the end of your turn, call <strong>Carrots are Cooked!</strong> Everyone else gets one final turn, then lowest total wins.</p>
+                <div class="scoring-grid">
+                    <span>Ace = <strong>1</strong></span>
+                    <span>2–10 = <strong>Face Value</strong></span>
+                    <span>J / Q / Black K = <strong>10</strong></span>
+                    <span class="red-king-badge">Red K (♥/♦) = <strong>-1</strong></span>
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button type="button" onclick="closeRulesModal()" class="btn primary">Close</button>
+            </div>
         </div>
     </div>
 
-    <script src="/static/js/game.js"></script>
+    <script src="{% static 'js/game.js' %}"></script>
 </body>
 </html>

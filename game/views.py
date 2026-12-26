@@ -1,7 +1,10 @@
+import json
+import secrets
+
+from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
-import json
 
 from .models import Room, Player
 from . import game_logic
@@ -11,6 +14,47 @@ def json_error(message, status=400):
     return JsonResponse({'error': message}, status=status)
 
 
+def _parse_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _get_provided_token(request, data=None):
+    token = request.headers.get('X-Player-Token')
+    if not token and data is not None:
+        token = data.get('player_token')
+    if not token:
+        token = request.GET.get('player_token')
+    return token
+
+
+def _get_authenticated_player(request, data=None, lock_room=False):
+    raw_id = data.get('player_id') if data is not None else request.GET.get('player_id')
+    player_id = _parse_int(raw_id)
+    if player_id is None:
+        return None, json_error("Player ID required")
+
+    try:
+        player = Player.objects.select_related('room').get(id=player_id)
+    except Player.DoesNotExist:
+        return None, json_error("Player not found")
+
+    if player.token:
+        provided = _get_provided_token(request, data) or ''
+        if not secrets.compare_digest(player.token, provided):
+            return None, json_error("Invalid player token", status=403)
+
+    if lock_room:
+        Room.objects.select_for_update().get(pk=player.room_id)
+        player = Player.objects.select_related('room').get(id=player_id)
+
+    return player, None
+
+
 @csrf_exempt
 @require_http_methods(["POST"])
 def create_room(request):
@@ -18,22 +62,23 @@ def create_room(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_name = data.get('name', '').strip()
+
+    player_name = str(data.get('name', '')).strip()[:20]
     if not player_name:
         return json_error("Name is required")
-    
+
     room = Room.objects.create()
     player = Player.objects.create(
         room=room,
         name=player_name,
-        position=0
+        position=0,
     )
-    
+
     return JsonResponse({
         'room_code': room.code,
         'player_id': player.id,
-        'position': player.position
+        'player_token': player.token,
+        'position': player.position,
     })
 
 
@@ -44,35 +89,37 @@ def join_room(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    room_code = data.get('room_code', '').strip().upper()
-    player_name = data.get('name', '').strip()
-    
+
+    room_code = str(data.get('room_code', '')).strip().upper()
+    player_name = str(data.get('name', '')).strip()[:20]
+
     if not room_code or not player_name:
         return json_error("Room code and name are required")
-    
-    try:
-        room = Room.objects.get(code=room_code)
-    except Room.DoesNotExist:
-        return json_error("Room not found")
-    
-    if room.state != 'waiting':
-        return json_error("Game already in progress")
-    
-    existing_count = room.players.count()
-    if existing_count >= 8:
-        return json_error("Room is full")
-    
-    player = Player.objects.create(
-        room=room,
-        name=player_name,
-        position=existing_count
-    )
-    
+
+    with transaction.atomic():
+        try:
+            room = Room.objects.select_for_update().get(code=room_code)
+        except Room.DoesNotExist:
+            return json_error("Room not found")
+
+        if room.state != 'waiting':
+            return json_error("Game already in progress")
+
+        existing_count = room.players.count()
+        if existing_count >= 8:
+            return json_error("Room is full")
+
+        player = Player.objects.create(
+            room=room,
+            name=player_name,
+            position=existing_count,
+        )
+
     return JsonResponse({
         'room_code': room.code,
         'player_id': player.id,
-        'position': player.position
+        'player_token': player.token,
+        'position': player.position,
     })
 
 
@@ -83,80 +130,154 @@ def start_game(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_id = data.get('player_id')
-    if not player_id:
-        return json_error("Player ID required")
-    
-    try:
-        player = Player.objects.get(id=player_id)
-    except Player.DoesNotExist:
-        return json_error("Player not found")
-    
-    room = player.room
-    if room.state != 'waiting':
-        return json_error("Game already started")
-    
-    if room.players.count() < 2:
-        return json_error("Need at least 2 players")
-    
-    if player.position != 0:
-        return json_error("Only the host can start the game")
-    
-    game_logic.start_game(room)
-    
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        room = player.room
+        if room.state != 'waiting':
+            return json_error("Game already started")
+
+        if room.players.count() < 2:
+            return json_error("Need at least 2 players")
+
+        if player.position != 0:
+            return json_error("Only the host can start the game")
+
+        game_logic.start_game(room, increment_round=False)
+
     return JsonResponse({'status': 'Game started'})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def play_again(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        room = player.room
+        if room.state != 'finished':
+            return json_error("Game is not finished yet")
+
+        if room.players.count() < 2:
+            return json_error("Need at least 2 players")
+
+        if player.position != 0:
+            return json_error("Only the host can start a new round")
+
+        game_logic.start_game(room, increment_round=True)
+
+    return JsonResponse({'status': 'New round started', 'round_number': room.round_number})
 
 
 @csrf_exempt
 @require_http_methods(["GET"])
 def game_state(request, room_code):
     room_code = room_code.upper()
-    
+
     try:
         room = Room.objects.get(code=room_code)
     except Room.DoesNotExist:
         return json_error("Room not found")
-    
-    player_id = request.GET.get('player_id')
-    
+
+    authed_player_id = None
+    raw_player_id = request.GET.get('player_id')
+    if raw_player_id is not None:
+        parsed_id = _parse_int(raw_player_id)
+        if parsed_id is not None:
+            try:
+                viewer = Player.objects.get(id=parsed_id, room=room)
+            except Player.DoesNotExist:
+                return json_error("Player not found")
+            if viewer.token:
+                provided = _get_provided_token(request) or ''
+                if not secrets.compare_digest(viewer.token, provided):
+                    return json_error("Invalid player token", status=403)
+            authed_player_id = viewer.id
+
+    players_list = list(room.players.all().order_by('position'))
+    cooked_by_id = None
     players_data = []
-    for player in room.players.all().order_by('position'):
+
+    for player in players_list:
+        if player.has_claimed_cooked:
+            cooked_by_id = player.id
+
+        is_owner = (authed_player_id is not None and authed_player_id == player.id)
+        peek_slots = set(player.peekable_slots or [])
         carrots = []
-        for i in range(4):
-            carrot = player.get_carrot(i)
-            visible = player.get_visible(i)
-            carrots.append({
-                'card': carrot if visible else None,
-                'visible': visible
-            })
-        
+
+        for i, carrot in enumerate(player.get_carrots()):
+            if carrot is None:
+                carrots.append({'card': None, 'empty': True, 'peeking': False})
+            elif room.state == 'finished':
+                carrots.append({'card': carrot, 'empty': False, 'peeking': False})
+            elif is_owner and i in peek_slots:
+                carrots.append({'card': carrot, 'empty': False, 'peeking': True})
+            else:
+                carrots.append({'card': None, 'empty': False, 'peeking': False})
+
         player_data = {
             'id': player.id,
             'name': player.name,
             'position': player.position,
             'carrots': carrots,
+            'active_carrot_count': player.active_carrot_count(),
             'hand_count': len(player.hand),
-            'has_claimed_cooked': player.has_claimed_cooked
+            'has_claimed_cooked': player.has_claimed_cooked,
+            'wins': player.wins or 0,
         }
-        if player_id and int(player_id) == player.id:
+        if is_owner:
             player_data['hand'] = player.hand
         players_data.append(player_data)
-    
+
     current_player = None
-    players_list = list(room.players.all().order_by('position'))
     if players_list and room.state == 'playing':
-        current_player = players_list[room.current_turn_index].id
-    
+        current_player = players_list[room.current_turn_index % len(players_list)].id
+
     return JsonResponse({
         'room_code': room.code,
         'state': room.state,
+        'round_number': room.round_number,
+        'turn_phase': room.turn_phase,
+        'drawn_source': room.drawn_source or None,
+        'pending_power': room.pending_power or None,
+        'match_open': room.match_open,
+        'cooked_by_id': cooked_by_id,
         'deck_count': len(room.deck),
         'discard_pile': room.discard_pile[-1] if room.discard_pile else None,
         'discard_count': len(room.discard_pile),
         'current_player_id': current_player,
+        'action_log': list(room.action_log or []),
         'players': players_data,
     })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def acknowledge_peek(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        game_logic.acknowledge_peek(player)
+
+    return JsonResponse({'status': 'ok'})
 
 
 @csrf_exempt
@@ -166,25 +287,24 @@ def draw_card(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_id = data.get('player_id')
+
     source = data.get('source', 'deck')
-    
-    try:
-        player = Player.objects.get(id=player_id)
-    except Player.DoesNotExist:
-        return json_error("Player not found")
-    
-    if source == 'deck':
-        card, error = game_logic.draw_from_deck(player)
-    elif source == 'discard':
-        card, error = game_logic.draw_from_discard(player)
-    else:
-        return json_error("Invalid source")
-    
-    if error:
-        return json_error(error)
-    
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        if source == 'deck':
+            card, error = game_logic.draw_from_deck(player)
+        elif source == 'discard':
+            card, error = game_logic.draw_from_discard(player)
+        else:
+            return json_error("Invalid source")
+
+        if error:
+            return json_error(error)
+
     return JsonResponse({'card': card, 'source': source})
 
 
@@ -195,24 +315,24 @@ def discard_card(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_id = data.get('player_id')
-    hand_card_index = data.get('hand_card_index', 0)
-    
-    try:
-        player = Player.objects.get(id=player_id)
-    except Player.DoesNotExist:
-        return json_error("Player not found")
-    
-    card, error = game_logic.discard_from_hand(player, hand_card_index)
-    if error:
-        return json_error(error)
-    
-    power_cards = ['7', '8', '9']
-    if card['value'] not in power_cards:
-        game_logic.get_next_turn(player.room)
-    
-    return JsonResponse({'card': card})
+
+    hand_card_index = _parse_int(data.get('hand_card_index', 0))
+    if hand_card_index is None:
+        hand_card_index = 0
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        card, error = game_logic.discard_from_hand(player, hand_card_index)
+        if error:
+            return json_error(error)
+
+        player.room.refresh_from_db()
+        power_triggered = player.room.pending_power or None
+
+    return JsonResponse({'card': card, 'power_triggered': power_triggered})
 
 
 @csrf_exempt
@@ -222,24 +342,23 @@ def replace_carrot_view(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_id = data.get('player_id')
-    hand_card_index = data.get('hand_card_index', 0)
-    carrot_index = data.get('carrot_index')
-    
+
+    hand_card_index = _parse_int(data.get('hand_card_index', 0))
+    if hand_card_index is None:
+        hand_card_index = 0
+
+    carrot_index = _parse_int(data.get('carrot_index'))
     if carrot_index is None:
         return json_error("Carrot index required")
-    
-    try:
-        player = Player.objects.get(id=player_id)
-    except Player.DoesNotExist:
-        return json_error("Player not found")
-    
-    result, error = game_logic.replace_carrot(player, hand_card_index, carrot_index)
-    if error:
-        return json_error(error)
 
-    game_logic.get_next_turn(player.room)
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        result, error = game_logic.replace_carrot(player, hand_card_index, carrot_index)
+        if error:
+            return json_error(error)
 
     return JsonResponse(result)
 
@@ -251,19 +370,57 @@ def claim_cooked_view(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_id = data.get('player_id')
-    
-    try:
-        player = Player.objects.get(id=player_id)
-    except Player.DoesNotExist:
-        return json_error("Player not found")
-    
-    success, error = game_logic.claim_cooked(player)
-    if error:
-        return json_error(error)
-    
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        success, error = game_logic.claim_cooked(player)
+        if error:
+            return json_error(error)
+
     return JsonResponse({'status': 'cooked claimed'})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def end_turn_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        success, error = game_logic.end_turn(player)
+        if error:
+            return json_error(error)
+
+    return JsonResponse({'status': 'turn ended'})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def skip_power_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        success, error = game_logic.skip_power(player)
+        if error:
+            return json_error(error)
+
+    return JsonResponse({'status': 'power skipped'})
 
 
 @csrf_exempt
@@ -273,63 +430,62 @@ def use_power(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_id = data.get('player_id')
-    power = data.get('power')
-    
-    try:
-        player = Player.objects.get(id=player_id)
-    except Player.DoesNotExist:
-        return json_error("Player not found")
-    
-    if power == '7':
-        target_carrot_index = data.get('target_carrot_index')
-        if target_carrot_index is None:
-            return json_error("Target carrot index required")
-        
-        result = game_logic.use_power_seven(player, target_carrot_index)
-        if len(result) == 2 and result[1]:
-            return json_error(result[1])
-        
-        carrot = result[0]
-        game_logic.get_next_turn(player.room)
-        return JsonResponse({'carrot': carrot})
-    
-    elif power == '8':
-        target_player_id = data.get('target_player_id')
-        target_carrot_index = data.get('target_carrot_index')
-        
-        if not target_player_id or target_carrot_index is None:
-            return json_error("Target player and carrot index required")
-        
-        result = game_logic.use_power_eight(player, target_player_id, target_carrot_index)
-        if len(result) == 2 and result[1]:
-            return json_error(result[1])
-        
-        carrot = result[0]
-        game_logic.get_next_turn(player.room)
-        return JsonResponse({'carrot': carrot})
-    
-    elif power == '9':
-        carrot1_player_id = data.get('carrot1_player_id')
-        carrot1_index = data.get('carrot1_index')
-        carrot2_player_id = data.get('carrot2_player_id')
-        carrot2_index = data.get('carrot2_index')
-        
-        if not all([carrot1_player_id, carrot1_index is not None, carrot2_player_id, carrot2_index is not None]):
-            return json_error("All swap parameters required")
-        
-        success, error = game_logic.use_power_nine(
-            player, carrot1_player_id, carrot1_index, carrot2_player_id, carrot2_index
-        )
-        if error:
-            return json_error(error)
-        
-        game_logic.get_next_turn(player.room)
-        return JsonResponse({'status': 'swap completed'})
-    
-    else:
-        return json_error("Invalid power")
+
+    power = str(data.get('power', ''))
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        if power == '7':
+            target_carrot_index = _parse_int(data.get('target_carrot_index'))
+            if target_carrot_index is None:
+                return json_error("Target carrot index required")
+
+            carrot, error = game_logic.use_power_seven(player, target_carrot_index)
+            if error:
+                return json_error(error)
+
+            return JsonResponse({'carrot': carrot})
+
+        elif power == '8':
+            target_player_id = _parse_int(data.get('target_player_id'))
+            target_carrot_index = _parse_int(data.get('target_carrot_index'))
+            if target_player_id is None or target_carrot_index is None:
+                return json_error("Target player and carrot index required")
+
+            carrot, error = game_logic.use_power_eight(
+                player, target_player_id, target_carrot_index
+            )
+            if error:
+                return json_error(error)
+
+            return JsonResponse({'carrot': carrot})
+
+        elif power == '9':
+            carrot1_player_id = _parse_int(data.get('carrot1_player_id'))
+            carrot1_index = _parse_int(data.get('carrot1_index'))
+            carrot2_player_id = _parse_int(data.get('carrot2_player_id'))
+            carrot2_index = _parse_int(data.get('carrot2_index'))
+
+            if any(v is None for v in (carrot1_player_id, carrot1_index, carrot2_player_id, carrot2_index)):
+                return json_error("All swap parameters required")
+
+            success, error = game_logic.use_power_nine(
+                player,
+                carrot1_player_id,
+                carrot1_index,
+                carrot2_player_id,
+                carrot2_index,
+            )
+            if error:
+                return json_error(error)
+
+            return JsonResponse({'status': 'swap completed'})
+
+        else:
+            return json_error("Invalid power")
 
 
 @csrf_exempt
@@ -339,40 +495,45 @@ def try_match(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
-    
-    player_id = data.get('player_id')
-    target_player_id = data.get('target_player_id')
-    carrot_index = data.get('carrot_index')
-    
-    if not target_player_id or carrot_index is None:
-        return json_error("Target player and carrot index required")
-    
-    try:
-        player = Player.objects.get(id=player_id)
-    except Player.DoesNotExist:
-        return json_error("Player not found")
-    
-    matched, error = game_logic.try_match_carrot(player, target_player_id, carrot_index)
-    if error:
-        return json_error(error)
-    
-    return JsonResponse({'matched': matched})
+
+    carrot_index = _parse_int(data.get('carrot_index'))
+    if carrot_index is None:
+        return json_error("Carrot index required")
+
+    raw_target = data.get('target_player_id')
+    target_player_id = _parse_int(raw_target) if raw_target is not None else None
+    if raw_target is not None and target_player_id is None:
+        return json_error("Invalid target player ID")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        result, error = game_logic.try_match_carrot(
+            player, carrot_index, target_player_id=target_player_id
+        )
+        if error:
+            return json_error(error)
+
+    return JsonResponse(result)
 
 
 @csrf_exempt
 @require_http_methods(["GET"])
 def scores(request, room_code):
     room_code = room_code.upper()
-    
+
     try:
         room = Room.objects.get(code=room_code)
     except Room.DoesNotExist:
         return json_error("Room not found")
-    
-    scores = game_logic.calculate_scores(room)
-    
+
+    scores_data = game_logic.calculate_scores(room)
+
     return JsonResponse({
         'room_code': room.code,
         'state': room.state,
-        'scores': scores
+        'round_number': room.round_number,
+        'scores': scores_data,
     })
