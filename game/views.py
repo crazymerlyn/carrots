@@ -400,8 +400,11 @@ def game_state(request, room_code):
         players_data.append(player_data)
 
     current_player = None
+    is_final_turn = False
     if players_list and room.state == 'playing':
-        current_player = players_list[room.current_turn_index % len(players_list)].id
+        cur_p = players_list[room.current_turn_index % len(players_list)]
+        current_player = cur_p.id
+        is_final_turn = cur_p.has_claimed_cooked
 
     return JsonResponse({
         'room_code': room.code,
@@ -412,6 +415,7 @@ def game_state(request, room_code):
         'pending_power': room.pending_power or None,
         'match_open': room.match_open,
         'cooked_by_id': cooked_by_id,
+        'is_final_turn': is_final_turn,
         'deck_count': len(room.deck),
         'discard_pile': room.discard_pile[-1] if room.discard_pile else None,
         'discard_count': len(room.discard_pile),

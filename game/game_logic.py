@@ -86,15 +86,20 @@ def _ai_observe_swap(room, p1_id, i1, p2_id, i2):
         ai.save(update_fields=['ai_memory'])
 
 
-def _append_log(room, event_type, message, highlights=None):
+def _append_log(room, event_type, message, highlights=None, actor_id=None, card=None):
     log = list(room.action_log or [])
     next_id = (log[-1]['id'] + 1) if log else 1
-    log.append({
+    entry = {
         'id': next_id,
         'type': event_type,
         'message': message,
         'highlights': highlights or [],
-    })
+    }
+    if actor_id is not None:
+        entry['actor_id'] = actor_id
+    if card is not None:
+        entry['card'] = card
+    log.append(entry)
     if len(log) > MAX_LOG_ENTRIES:
         log = log[-MAX_LOG_ENTRIES:]
     room.action_log = log
@@ -201,6 +206,7 @@ def start_game(room, increment_round=False):
             room,
             'start',
             f"Round {room.round_number} started! Starter discard: {card_label(starter)}.",
+            card=starter,
         )
     else:
         _append_log(room, 'start', f"Round {room.round_number} started!")
@@ -240,7 +246,7 @@ def draw_from_deck(player):
 
     if reshuffled:
         _append_log(room, 'reshuffle', "Discard pile reshuffled into the deck.")
-    _append_log(room, 'draw', f"{player.name} drew a card from the deck.")
+    _append_log(room, 'draw', f"{player.name} drew a card from the deck.", actor_id=player.id)
 
     player.save()
     room.save()
@@ -276,6 +282,8 @@ def draw_from_discard(player):
         room,
         'draw_discard',
         f"{player.name} took {card_label(card)} from the discard pile.",
+        actor_id=player.id,
+        card=card,
     )
 
     player.save()
@@ -306,7 +314,13 @@ def discard_from_hand(player, hand_card_index=0):
     room.discard_pile = discard_pile
     room.match_open = True
     room.drawn_source = ''
-    _append_log(room, 'discard', f"{player.name} discarded {card_label(card)}.")
+    _append_log(
+        room,
+        'discard',
+        f"{player.name} discarded {card_label(card)}.",
+        actor_id=player.id,
+        card=card,
+    )
 
     player.save()
     if card['value'] in POWER_VALUES:
@@ -355,6 +369,8 @@ def replace_carrot(player, hand_card_index, carrot_index):
         'replace',
         f"{player.name} replaced carrot #{carrot_index + 1} and discarded {card_label(old_card)}.",
         highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
+        actor_id=player.id,
+        card=old_card,
     )
 
     player.save()
@@ -402,6 +418,7 @@ def use_power_seven(player, target_carrot_index):
         'power_7',
         f"{player.name} used Power 7 to peek at carrot #{target_carrot_index + 1}.",
         highlights=[{'player_id': player.id, 'carrot_index': target_carrot_index}],
+        actor_id=player.id,
     )
     _finish_action_phase(room)
     return carrot, None
@@ -442,6 +459,7 @@ def use_power_eight(player, target_player_id, target_carrot_index):
         'power_8',
         f"{player.name} used Power 8 to peek at {target_player.name}'s carrot #{target_carrot_index + 1}.",
         highlights=[{'player_id': target_player.id, 'carrot_index': target_carrot_index}],
+        actor_id=player.id,
     )
     _finish_action_phase(room)
     return carrot, None
@@ -513,6 +531,7 @@ def use_power_nine(player, carrot1_player_id, carrot1_index, carrot2_player_id, 
             {'player_id': player1.id, 'carrot_index': carrot1_index},
             {'player_id': player2.id, 'carrot_index': carrot2_index},
         ],
+        actor_id=player.id,
     )
     _finish_action_phase(room)
     return True, None
@@ -523,7 +542,12 @@ def skip_power(player):
     if err:
         return False, err
 
-    _append_log(room, 'power_skip', f"{player.name} skipped Power {room.pending_power}.")
+    _append_log(
+        room,
+        'power_skip',
+        f"{player.name} skipped Power {room.pending_power}.",
+        actor_id=player.id,
+    )
     _finish_action_phase(room)
     return True, None
 
@@ -550,26 +574,25 @@ def claim_cooked(player):
     _append_log(
         room,
         'cooked',
-        f"🔥 {player.name} claimed their carrots are COOKED! Final round!",
+        f"🔥 {player.name} claimed their carrots are COOKED! Everyone gets one final turn!",
+        actor_id=player.id,
     )
-    get_next_turn(room)
+    get_next_turn(room, just_claimed_cooked=True)
     return True, None
 
 
-def get_next_turn(room):
+def get_next_turn(room, just_claimed_cooked=False):
     players = list(room.players.all().order_by('position'))
     if not players:
         return
 
-    room.current_turn_index = (room.current_turn_index + 1) % len(players)
-    room.turn_phase = 'draw'
-    room.drawn_source = ''
-    room.pending_power = ''
-
-    next_player = players[room.current_turn_index]
-    if next_player.has_claimed_cooked:
+    finishing_player = players[room.current_turn_index % len(players)]
+    if not just_claimed_cooked and finishing_player.has_claimed_cooked:
         room.state = 'finished'
         room.match_open = False
+        room.turn_phase = 'draw'
+        room.drawn_source = ''
+        room.pending_power = ''
 
         scored = [(p, p.calculate_score()) for p in players]
         min_score = min(score for _, score in scored)
@@ -581,6 +604,20 @@ def get_next_turn(room):
         _append_log(room, 'finish', "🏁 Game over! Final carrots revealed.")
         room.save()
         return
+
+    room.current_turn_index = (room.current_turn_index + 1) % len(players)
+    room.turn_phase = 'draw'
+    room.drawn_source = ''
+    room.pending_power = ''
+
+    next_player = players[room.current_turn_index]
+    if next_player.has_claimed_cooked:
+        _append_log(
+            room,
+            'final_turn',
+            f"🔥 Final turn of the game! {next_player.name} takes the last turn.",
+            actor_id=next_player.id,
+        )
 
     room.save()
 
@@ -626,6 +663,8 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
             'match_hit',
             f"⚡ {player.name} matched {card_label(carrot)} and shed carrot #{carrot_index + 1}!",
             highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
+            actor_id=player.id,
+            card=carrot,
         )
         room.save()
         return {
@@ -647,6 +686,7 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
         'match_miss',
         f"❌ {player.name} flipped {card_label(carrot)} (needed {top_discard['value']}) and took {penalties_added} penalty carrot(s)!",
         highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
+        actor_id=player.id,
     )
     room.save()
     return {

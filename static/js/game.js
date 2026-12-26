@@ -8,9 +8,12 @@ let aiStepTimer = null;
 let aiScheduledForPlayerId = null;
 let aiStepInFlight = false;
 let snapMode = false;
-let powerModalDismissed = false;
 let swapSelections = [];
+let localTempPeek = null;
 let lastSeenLogId = 0;
+let lastAnimatedLogId = 0;
+let lastBoardRenderKey = '';
+let lastTurnPlayerId = null;
 let activeLobbyTab = 'solo';
 let soloNumBots = 2;
 let soloDifficulty = 'medium';
@@ -118,6 +121,38 @@ function stopAiTimer() {
     aiScheduledForPlayerId = null;
 }
 
+function clearTempPeek(shouldRender = false) {
+    if (localTempPeek?.timerId) {
+        clearTimeout(localTempPeek.timerId);
+    }
+    const hadPeek = localTempPeek !== null;
+    localTempPeek = null;
+    if (shouldRender && hadPeek) {
+        lastBoardRenderKey = '';
+        updateUI();
+    }
+}
+
+function setTempPeek(targetPlayerId, carrotIndex, card, label = 'PEEK', isMiss = false) {
+    clearTempPeek(false);
+    const timerId = setTimeout(() => {
+        if (localTempPeek && localTempPeek.playerId === targetPlayerId && localTempPeek.carrotIndex === carrotIndex) {
+            localTempPeek = null;
+            lastBoardRenderKey = '';
+            updateUI();
+        }
+    }, 4000);
+    localTempPeek = {
+        playerId: targetPlayerId,
+        carrotIndex,
+        card,
+        label,
+        isMiss,
+        timerId,
+    };
+    lastBoardRenderKey = '';
+}
+
 function maybeScheduleAiStep() {
     if (!gameState || gameState.state !== 'playing' || snapMode) {
         stopAiTimer();
@@ -175,6 +210,28 @@ function schedulePoll(delayMs = 2000) {
     }, delayMs);
 }
 
+function captureBoardRects() {
+    const rects = { slots: {}, opponents: {}, deck: null, discard: null, drawn: null };
+    if (typeof document.querySelectorAll !== 'function') return rects;
+    const deckEl = document.getElementById('deck-pile');
+    const discardEl = document.getElementById('discard-pile');
+    const drawnEl = document.getElementById('drawn-tray');
+    if (deckEl?.getBoundingClientRect) rects.deck = deckEl.getBoundingClientRect();
+    if (discardEl?.getBoundingClientRect) rects.discard = discardEl.getBoundingClientRect();
+    if (drawnEl?.getBoundingClientRect && drawnEl.style.display !== 'none') rects.drawn = drawnEl.getBoundingClientRect();
+    document.querySelectorAll('.card[data-player-id][data-carrot-index]').forEach(el => {
+        if (el.getBoundingClientRect) {
+            rects.slots[`${el.dataset.playerId}:${el.dataset.carrotIndex}`] = el.getBoundingClientRect();
+        }
+    });
+    document.querySelectorAll('.opponent[data-player-id]').forEach(el => {
+        if (el.getBoundingClientRect) {
+            rects.opponents[el.dataset.playerId] = el.getBoundingClientRect();
+        }
+    });
+    return rects;
+}
+
 async function refreshGameState() {
     if (!roomCode) return;
     try {
@@ -184,13 +241,20 @@ async function refreshGameState() {
         const prevRound = gameState?.round_number;
         const prevPower = gameState?.pending_power;
 
+        const preRects = captureBoardRects();
         gameState = state;
 
-        if (state.turn_phase !== 'power' || state.pending_power !== prevPower) {
-            powerModalDismissed = false;
+        if (state.turn_phase !== 'power' || prevPower !== state.pending_power) {
+            swapSelections = [];
         }
         if (!state.match_open) {
             snapMode = false;
+        }
+        if (prevRound && state.round_number !== prevRound) {
+            lastAnimatedLogId = 0;
+            lastSeenLogId = 0;
+            lastBoardRenderKey = '';
+            clearTempPeek(false);
         }
 
         const myPlayer = state.players.find(p => p.id === playerId);
@@ -203,6 +267,7 @@ async function refreshGameState() {
         }
 
         updateUI();
+        runNewLogAnimations(preRects);
 
         if (state.state === 'finished' && prevState !== 'finished') {
             await showGameOver();
@@ -241,6 +306,9 @@ async function tryReconnect() {
         }
         isHost = me.position === 0;
         gameState = state;
+        const entries = state.action_log || [];
+        lastAnimatedLogId = entries.length ? entries[entries.length - 1].id : 0;
+        lastSeenLogId = lastAnimatedLogId;
         saveSession();
 
         if (state.state === 'waiting') {
@@ -311,6 +379,8 @@ async function createSoloGame() {
         roomCode = result.room_code;
         isHost = true;
         lastSeenLogId = 0;
+        lastAnimatedLogId = 0;
+        lastBoardRenderKey = '';
 
         saveSession();
         await refreshGameState();
@@ -358,6 +428,8 @@ async function createRoom() {
         roomCode = result.room_code;
         isHost = true;
         lastSeenLogId = 0;
+        lastAnimatedLogId = 0;
+        lastBoardRenderKey = '';
 
         saveSession();
         await refreshGameState();
@@ -384,6 +456,8 @@ async function joinRoom() {
         roomCode = result.room_code;
         isHost = false;
         lastSeenLogId = 0;
+        lastAnimatedLogId = 0;
+        lastBoardRenderKey = '';
 
         saveSession();
         await refreshGameState();
@@ -397,6 +471,8 @@ async function joinRoom() {
 async function startGame() {
     try {
         await apiCall('/start-game/', 'POST', { player_id: playerId });
+        lastAnimatedLogId = 0;
+        lastBoardRenderKey = '';
         await refreshGameState();
         showScreen('game-screen');
         schedulePoll(2000);
@@ -408,9 +484,12 @@ async function startGame() {
 async function playAgain() {
     try {
         await apiCall('/play-again/', 'POST', { player_id: playerId });
-        powerModalDismissed = false;
         snapMode = false;
+        swapSelections = [];
+        clearTempPeek(false);
         lastSeenLogId = 0;
+        lastAnimatedLogId = 0;
+        lastBoardRenderKey = '';
         await refreshGameState();
         showScreen('game-screen');
         schedulePoll(2000);
@@ -513,6 +592,33 @@ function getRecentHighlights() {
     return new Set(latest.highlights.map(h => `${h.player_id}:${h.carrot_index}`));
 }
 
+function computeBoardRenderKey() {
+    const tempKey = localTempPeek
+        ? `${localTempPeek.playerId}:${localTempPeek.carrotIndex}:${localTempPeek.card?.value || ''}`
+        : '';
+    const swapKey = swapSelections.map(s => `${s.playerId}:${s.carrotIndex}`).join(',');
+    const logLastId = gameState.action_log?.length
+        ? gameState.action_log[gameState.action_log.length - 1].id
+        : 0;
+    return JSON.stringify({
+        round: gameState.round_number,
+        turn: gameState.current_player_id,
+        phase: gameState.turn_phase,
+        source: gameState.drawn_source,
+        power: gameState.pending_power,
+        match: gameState.match_open,
+        cooked: gameState.cooked_by_id,
+        finalTurn: gameState.is_final_turn,
+        discard: gameState.discard_pile,
+        deck: gameState.deck_count,
+        players: gameState.players,
+        snapMode,
+        swapKey,
+        tempKey,
+        logLastId,
+    });
+}
+
 function updateGameBoard() {
     const myPlayer = gameState.players.find(p => p.id === playerId);
     const currentPlayer = gameState.players.find(p => p.id === gameState.current_player_id);
@@ -526,73 +632,98 @@ function updateGameBoard() {
     document.getElementById('deck-pile-count').textContent = gameState.deck_count;
 
     const turnIndicator = document.getElementById('turn-indicator');
+    const turnChanged = lastTurnPlayerId !== gameState.current_player_id;
+    lastTurnPlayerId = gameState.current_player_id;
+
     if (isMyTurn) {
-        turnIndicator.textContent = 'Your Turn!';
-        turnIndicator.className = 'turn-indicator my-turn';
+        turnIndicator.textContent = gameState.is_final_turn ? 'Your Final Turn!' : 'Your Turn!';
+        turnIndicator.className = `turn-indicator my-turn${turnChanged ? ' turn-pop' : ''}`;
     } else {
         turnIndicator.textContent = `${currentPlayer ? currentPlayer.name : 'Someone'}'s Turn`;
-        turnIndicator.className = 'turn-indicator';
+        turnIndicator.className = `turn-indicator${turnChanged ? ' turn-pop' : ''}`;
     }
 
     const cookedBanner = document.getElementById('cooked-banner');
     if (gameState.cooked_by_id) {
         const chef = gameState.players.find(p => p.id === gameState.cooked_by_id);
-        cookedBanner.textContent = `🔥 ${chef ? chef.name : 'Someone'} claimed their carrots are COOKED! Final round in progress!`;
+        const chefName = chef ? chef.name : 'Someone';
+        if (gameState.is_final_turn) {
+            cookedBanner.textContent = `🔥 FINAL TURN OF THE GAME! ${chefName} takes the last turn!`;
+            cookedBanner.className = 'cooked-banner final-turn';
+        } else {
+            cookedBanner.textContent = `🔥 ${chefName} claimed their carrots are COOKED! Everyone (including ${chefName}) gets one final turn!`;
+            cookedBanner.className = 'cooked-banner';
+        }
         cookedBanner.style.display = 'block';
     } else {
         cookedBanner.style.display = 'none';
     }
 
-    updatePhaseBanner(isMyTurn, phase, currentPlayer);
+    updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer);
 
-    const deckPile = document.getElementById('deck-pile');
-    deckPile.className = `card card-back deck-card ${isMyTurn && phase === 'draw' ? 'draw-ready interactive' : ''}`;
+    const renderKey = computeBoardRenderKey();
+    if (renderKey !== lastBoardRenderKey) {
+        lastBoardRenderKey = renderKey;
 
-    const discardPile = document.getElementById('discard-pile');
-    if (gameState.discard_pile) {
-        const card = gameState.discard_pile;
-        const canDrawDiscard = isMyTurn && phase === 'draw' && (myPlayer?.active_carrot_count || 0) > 0;
-        discardPile.className = `card face-up ${escapeHtml(card.suit)} discard-card ${canDrawDiscard ? 'draw-ready interactive' : ''}`;
-        discardPile.innerHTML = renderCardInner(card);
-    } else {
-        discardPile.className = 'card discard-card empty-slot';
-        discardPile.innerHTML = '<span>Empty</span>';
-    }
+        const deckPile = document.getElementById('deck-pile');
+        deckPile.className = `card card-back deck-card ${isMyTurn && phase === 'draw' ? 'draw-ready interactive' : ''}`;
 
-    updateOpponents(highlights);
-    updateMyCarrots(myPlayer, isMyTurn, phase, highlights);
-    updateDrawnTray(myPlayer, isMyTurn, phase);
-    updateActionButtons(myPlayer, isMyTurn, phase);
-    updateActionLog();
-
-    const modal = document.getElementById('power-modal');
-    if (isMyTurn && phase === 'power' && gameState.pending_power && !powerModalDismissed) {
-        const alreadyOpen = (
-            modal.style.display === 'flex' &&
-            modal.dataset.mode === 'pending-power' &&
-            modal.dataset.power === gameState.pending_power
-        );
-        if (!alreadyOpen) {
-            openPendingPowerModal();
+        const discardPile = document.getElementById('discard-pile');
+        if (gameState.discard_pile) {
+            const card = gameState.discard_pile;
+            const canDrawDiscard = isMyTurn && phase === 'draw' && (myPlayer?.active_carrot_count || 0) > 0;
+            discardPile.className = `card face-up ${escapeHtml(card.suit)} discard-card ${canDrawDiscard ? 'draw-ready interactive' : ''}`;
+            discardPile.innerHTML = renderCardInner(card);
+        } else {
+            discardPile.className = 'card discard-card empty-slot';
+            discardPile.innerHTML = '<span>Empty</span>';
         }
-    } else if (!isMyTurn || phase !== 'power') {
-        if (modal.dataset.mode === 'pending-power') {
-            closePowerModal();
-        }
+
+        updateOpponents(myPlayer, isMyTurn, phase, highlights);
+        updateMyCarrots(myPlayer, isMyTurn, phase, highlights);
+        updateDrawnTray(myPlayer, isMyTurn, phase);
+        updateActionButtons(myPlayer, isMyTurn, phase);
+        updateActionLog();
     }
 
     maybeScheduleAiStep();
 }
 
-function updatePhaseBanner(isMyTurn, phase, currentPlayer) {
+function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer) {
     const banner = document.getElementById('phase-banner');
     if (snapMode) {
         banner.className = 'phase-banner snap-active';
-        banner.textContent = '⚡ Snap Match active — click one of YOUR carrots with the same rank as the top discard (or click Cancel Snap).';
+        banner.textContent = '⚡ Snap Match active — click one of YOUR carrots with the same rank as the top discard (or Cancel Snap).';
         return;
     }
 
     if (isMyTurn) {
+        if (phase === 'power') {
+            banner.className = 'phase-banner power-active';
+            const power = gameState.pending_power;
+            if (power === '7') {
+                banner.textContent = (myPlayer?.active_carrot_count || 0) === 0
+                    ? 'Power 7: You have no carrots left to peek — click Skip Power.'
+                    : '👁️ Power 7 — Click one of YOUR carrots below to privately peek at it.';
+            } else if (power === '8') {
+                const hasOpp = gameState.players.some(p => p.id !== playerId && p.active_carrot_count > 0);
+                banner.textContent = hasOpp
+                    ? "👁️ Power 8 — Click any OPPONENT'S carrot above to privately inspect it."
+                    : 'Power 8: No opponent carrots left — click Skip Power.';
+            } else if (power === '9') {
+                const total = gameState.players.reduce((sum, p) => sum + (p.active_carrot_count || 0), 0);
+                if (total < 2) {
+                    banner.textContent = 'Power 9: Fewer than 2 carrots on the table — click Skip Power.';
+                } else if (swapSelections.length === 1) {
+                    const s = swapSelections[0];
+                    banner.textContent = `🔄 Power 9 — Selected ${s.playerName} #${s.carrotIndex + 1}. Click a second carrot anywhere on the board to swap!`;
+                } else {
+                    banner.textContent = '🔄 Power 9 — Click any two carrots directly on the table to blind-swap them!';
+                }
+            }
+            return;
+        }
+
         banner.className = 'phase-banner my-action';
         if (phase === 'draw') {
             banner.textContent = 'Step 1: Draw a card from the Deck or take the top Discard card.';
@@ -602,10 +733,8 @@ function updatePhaseBanner(isMyTurn, phase, currentPlayer) {
             } else {
                 banner.textContent = 'Step 2: Click one of your carrots below to replace it, or Discard your drawn card.';
             }
-        } else if (phase === 'power') {
-            banner.textContent = `Power ${gameState.pending_power}: Use your card power or Skip Power.`;
         } else if (phase === 'end_turn') {
-            banner.textContent = 'End of turn: Click End Turn, or call "Carrots are Cooked!" to start the final round.';
+            banner.textContent = 'End of turn: Click End Turn, or call "Carrots are Cooked!" so everyone gets one final turn.';
         }
     } else {
         banner.className = 'phase-banner';
@@ -617,9 +746,10 @@ function updatePhaseBanner(isMyTurn, phase, currentPlayer) {
     }
 }
 
-function updateOpponents(highlights) {
+function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
     const opponentsArea = document.getElementById('opponents-area');
     const opponents = gameState.players.filter(p => p.id !== playerId);
+    const canTargetOpp = !snapMode && isMyTurn && phase === 'power' && (gameState.pending_power === '8' || gameState.pending_power === '9');
 
     opponentsArea.innerHTML = opponents.map(p => {
         const isTheirTurn = gameState.current_player_id === p.id;
@@ -637,12 +767,45 @@ function updateOpponents(highlights) {
                     ${p.carrots.map((c, i) => {
                         const hl = highlights.has(`${p.id}:${i}`) ? 'recent-highlight' : '';
                         if (c.empty) {
-                            return `<div class="card empty-slot ${hl}">—</div>`;
+                            return `<div class="card empty-slot ${hl}" data-player-id="${p.id}" data-carrot-index="${i}">—</div>`;
                         }
+
+                        const isTempPeek = localTempPeek && localTempPeek.playerId === p.id && localTempPeek.carrotIndex === i && localTempPeek.card;
+                        const isSwapPicked = swapSelections.some(s => s.playerId === p.id && s.carrotIndex === i);
+                        const classes = [];
+                        if (canTargetOpp) classes.push('selectable-power interactive');
+                        if (isSwapPicked) classes.push('swap-selected');
+                        if (hl) classes.push(hl);
+
+                        if (isTempPeek) {
+                            return `
+                                <div class="card face-up ${escapeHtml(localTempPeek.card.suit)} card-flip-in ${classes.join(' ')}"
+                                     data-player-id="${p.id}" data-carrot-index="${i}"
+                                     onclick="handleOpponentCarrotClick(${p.id}, ${i})">
+                                    <span class="peek-badge">${escapeHtml(localTempPeek.label)}</span>
+                                    ${renderCardInner(localTempPeek.card)}
+                                </div>
+                            `;
+                        }
+
                         if (c.card) {
-                            return `<div class="card face-up ${escapeHtml(c.card.suit)} ${hl}">${renderCardInner(c.card)}</div>`;
+                            return `
+                                <div class="card face-up ${escapeHtml(c.card.suit)} ${classes.join(' ')}"
+                                     data-player-id="${p.id}" data-carrot-index="${i}"
+                                     onclick="handleOpponentCarrotClick(${p.id}, ${i})">
+                                    ${renderCardInner(c.card)}
+                                </div>
+                            `;
                         }
-                        return `<div class="card card-back ${hl}"><span class="slot-badge">#${i + 1}</span></div>`;
+
+                        return `
+                            <div class="card card-back ${classes.join(' ')}"
+                                 data-player-id="${p.id}" data-carrot-index="${i}"
+                                 onclick="handleOpponentCarrotClick(${p.id}, ${i})">
+                                ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
+                                <span class="slot-badge">#${i + 1}</span>
+                            </div>
+                        `;
                     }).join('')}
                 </div>
                 <div class="opponent-meta">
@@ -667,13 +830,23 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
         grid.className = 'carrots-grid';
     }
 
-    const canReplace = isMyTurn && phase === 'action' && (myPlayer.hand?.length || 0) > 0;
+    const canReplace = !snapMode && isMyTurn && phase === 'action' && (myPlayer.hand?.length || 0) > 0;
+    const canPowerOwn = !snapMode && isMyTurn && phase === 'power' && (gameState.pending_power === '7' || gameState.pending_power === '9');
     const canMatch = snapMode && gameState.match_open;
 
-    const hasPeeks = myPlayer.carrots.some(c => c.peeking);
+    const hasServerPeeks = myPlayer.carrots.some(c => c.peeking);
+    const hasTempPeek = localTempPeek !== null;
     const ackBtn = document.getElementById('ack-peek-btn');
     if (ackBtn) {
-        ackBtn.style.display = hasPeeks ? 'inline-flex' : 'none';
+        if (hasServerPeeks) {
+            ackBtn.textContent = 'Hide Bottom 2';
+            ackBtn.style.display = 'inline-flex';
+        } else if (hasTempPeek) {
+            ackBtn.textContent = 'Hide Peek';
+            ackBtn.style.display = 'inline-flex';
+        } else {
+            ackBtn.style.display = 'none';
+        }
     }
 
     const scoreHint = document.getElementById('my-score-hint');
@@ -684,32 +857,43 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
     grid.innerHTML = myPlayer.carrots.map((c, i) => {
         const hl = highlights.has(`${myPlayer.id}:${i}`) ? 'recent-highlight' : '';
         if (c.empty) {
-            return `<div class="card empty-slot ${hl}" data-carrot-index="${i}">Cleared</div>`;
+            return `<div class="card empty-slot ${hl}" data-player-id="${myPlayer.id}" data-carrot-index="${i}">Cleared</div>`;
         }
 
-        let extraClass = '';
-        if (canMatch) {
-            extraClass = 'selectable-match interactive';
-        } else if (canReplace) {
-            extraClass = 'selectable-replace interactive';
-        }
+        const isTempPeek = localTempPeek && localTempPeek.playerId === myPlayer.id && localTempPeek.carrotIndex === i && localTempPeek.card;
+        const isSwapPicked = swapSelections.some(s => s.playerId === myPlayer.id && s.carrotIndex === i);
+        const classes = [];
+        if (canMatch) classes.push('selectable-match interactive');
+        else if (canPowerOwn) classes.push('selectable-power interactive');
+        else if (canReplace) classes.push('selectable-replace interactive');
+        if (isSwapPicked) classes.push('swap-selected');
+        if (hl) classes.push(hl);
 
-        if (c.card) {
+        const displayCard = isTempPeek ? localTempPeek.card : c.card;
+        if (displayCard) {
+            const animClass = isTempPeek ? (localTempPeek.isMiss ? 'card-flip-in card-shake' : 'card-flip-in') : '';
+            const badgeHtml = isTempPeek
+                ? `<span class="peek-badge ${localTempPeek.isMiss ? 'miss-badge' : ''}">${escapeHtml(localTempPeek.label)}</span>`
+                : (c.peeking ? '<span class="peek-badge">PEEK</span>' : '');
             return `
-                <div class="card face-up ${escapeHtml(c.card.suit)} ${extraClass} ${hl}"
+                <div class="card face-up ${escapeHtml(displayCard.suit)} ${animClass} ${classes.join(' ')}"
+                     data-player-id="${myPlayer.id}"
                      data-carrot-index="${i}"
                      onclick="handleMyCarrotClick(${i})">
-                    ${c.peeking ? '<span class="peek-badge">PEEK</span>' : ''}
-                    ${renderCardInner(c.card)}
+                    ${badgeHtml}
+                    ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
+                    ${renderCardInner(displayCard)}
                     <span class="slot-badge">#${i + 1}</span>
                 </div>
             `;
         }
 
         return `
-            <div class="card card-back ${extraClass} ${hl}"
+            <div class="card card-back ${classes.join(' ')}"
+                 data-player-id="${myPlayer.id}"
                  data-carrot-index="${i}"
                  onclick="handleMyCarrotClick(${i})">
+                ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
                 <span class="slot-badge">#${i + 1}</span>
             </div>
         `;
@@ -730,7 +914,7 @@ function updateDrawnTray(myPlayer, isMyTurn, phase) {
     const fromDiscard = gameState.drawn_source === 'discard';
     tray.style.display = 'flex';
     tray.innerHTML = `
-        <div class="card face-up ${escapeHtml(card.suit)} selected">
+        <div class="card face-up ${escapeHtml(card.suit)} selected card-flip-in">
             ${renderCardInner(card)}
         </div>
         <div class="drawn-tray-info">
@@ -754,8 +938,10 @@ function updateActionButtons(myPlayer, isMyTurn, phase) {
     }
 
     if (isMyTurn && phase === 'power' && gameState.pending_power) {
-        buttons.push(`<button type="button" onclick="reopenPendingPower()" class="btn primary">Use Power ${escapeHtml(gameState.pending_power)}</button>`);
-        buttons.push(`<button type="button" onclick="skipPower()" class="btn ghost">Skip Power</button>`);
+        if (gameState.pending_power === '9' && swapSelections.length > 0) {
+            buttons.push(`<button type="button" onclick="resetSwapSelection()" class="btn secondary">Clear Selection</button>`);
+        }
+        buttons.push(`<button type="button" onclick="skipPower()" class="btn ghost">Skip Power ${escapeHtml(gameState.pending_power)}</button>`);
     }
 
     if (isMyTurn && phase === 'end_turn') {
@@ -781,7 +967,10 @@ function updateActionLog() {
     if (!list) return;
     const entries = gameState?.action_log || [];
     const reversed = [...entries].reverse();
-    list.innerHTML = reversed.map(e => `<li>${escapeHtml(e.message)}</li>`).join('');
+    list.innerHTML = reversed.map(e => {
+        const isNew = e.id > lastSeenLogId;
+        return `<li class="${isNew ? 'feed-slide-in' : ''}">${escapeHtml(e.message)}</li>`;
+    }).join('');
 
     if (entries.length) {
         const latest = entries[entries.length - 1];
@@ -791,8 +980,118 @@ function updateActionLog() {
     }
 }
 
+function animateCardFlight(fromRect, toRect, innerHtml, extraClasses, durationMs = 420) {
+    if (!fromRect || !toRect || !fromRect.width || !toRect.width) return;
+    if (typeof document.createElement !== 'function' || !document.body) return;
+
+    const flyer = document.createElement('div');
+    flyer.className = `card flying-card ${extraClasses}`;
+    flyer.style.left = `${fromRect.left}px`;
+    flyer.style.top = `${fromRect.top}px`;
+    flyer.style.width = `${fromRect.width}px`;
+    flyer.style.height = `${fromRect.height}px`;
+    flyer.style.transform = 'translate3d(0, 0, 0) scale(1)';
+    flyer.innerHTML = innerHtml || '';
+    document.body.appendChild(flyer);
+
+    const dx = (toRect.left + toRect.width / 2) - (fromRect.left + fromRect.width / 2);
+    const dy = (toRect.top + toRect.height / 2) - (fromRect.top + fromRect.height / 2);
+    const scaleX = toRect.width / fromRect.width;
+    const scaleY = toRect.height / fromRect.height;
+
+    const startFlight = () => {
+        flyer.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scaleX}, ${scaleY})`;
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => window.requestAnimationFrame(startFlight));
+    } else {
+        setTimeout(startFlight, 16);
+    }
+
+    setTimeout(() => {
+        flyer.remove();
+    }, durationMs + 60);
+}
+
+function pulseElement(el, className, durationMs = 360) {
+    if (!el || !el.classList) return;
+    el.classList.remove(className);
+    if (el.offsetWidth !== undefined) void el.offsetWidth;
+    el.classList.add(className);
+    setTimeout(() => el.classList.remove(className), durationMs);
+}
+
+function runNewLogAnimations(preRects) {
+    const entries = gameState?.action_log || [];
+    const newEntries = entries.filter(e => e.id > lastAnimatedLogId);
+    if (!newEntries.length) return;
+    lastAnimatedLogId = entries[entries.length - 1].id;
+
+    const postRects = captureBoardRects();
+    const deckRect = preRects.deck || postRects.deck;
+    const discardPre = preRects.discard || postRects.discard;
+    const discardPost = postRects.discard || preRects.discard;
+    const discardEl = document.getElementById('discard-pile');
+
+    newEntries.forEach((entry, idx) => {
+        setTimeout(() => {
+            const hl = entry.highlights && entry.highlights[0];
+            const actorCardRect = entry.actor_id === playerId
+                ? (postRects.drawn || preRects.drawn)
+                : (postRects.opponents[entry.actor_id] || preRects.opponents[entry.actor_id]);
+
+            if (entry.type === 'start') {
+                document.querySelectorAll('#my-carrots .card').forEach((el, i) => {
+                    el.style.setProperty('--deal-order', i);
+                    pulseElement(el, 'card-deal-in', 550);
+                });
+                pulseElement(discardEl, 'card-land', 320);
+            } else if (entry.type === 'draw') {
+                const targetRect = entry.actor_id === playerId ? postRects.drawn : actorCardRect;
+                animateCardFlight(deckRect, targetRect, '', 'card-back');
+            } else if (entry.type === 'draw_discard' && entry.card) {
+                const targetRect = entry.actor_id === playerId ? postRects.drawn : actorCardRect;
+                animateCardFlight(discardPre, targetRect, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
+            } else if (entry.type === 'discard' && entry.card) {
+                const fromRect = entry.actor_id === playerId ? (preRects.drawn || deckRect) : actorCardRect;
+                animateCardFlight(fromRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
+                pulseElement(discardEl, 'card-land', 340);
+            } else if (entry.type === 'replace' && entry.card && hl) {
+                const slotKey = `${hl.player_id}:${hl.carrot_index}`;
+                const slotRect = preRects.slots[slotKey] || postRects.slots[slotKey];
+                animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
+                pulseElement(discardEl, 'card-land', 340);
+            } else if (entry.type === 'power_9' && entry.highlights && entry.highlights.length >= 2) {
+                const k1 = `${entry.highlights[0].player_id}:${entry.highlights[0].carrot_index}`;
+                const k2 = `${entry.highlights[1].player_id}:${entry.highlights[1].carrot_index}`;
+                const r1 = preRects.slots[k1] || postRects.slots[k1];
+                const r2 = preRects.slots[k2] || postRects.slots[k2];
+                animateCardFlight(r1, r2, '', 'card-back');
+                animateCardFlight(r2, r1, '', 'card-back');
+            } else if (entry.type === 'match_hit' && entry.card && hl) {
+                const slotKey = `${hl.player_id}:${hl.carrot_index}`;
+                const slotRect = preRects.slots[slotKey] || postRects.slots[slotKey];
+                animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
+                pulseElement(discardEl, 'card-land', 340);
+            } else if (entry.type === 'match_miss' && hl) {
+                const slotEl = document.querySelector(`.card[data-player-id="${hl.player_id}"][data-carrot-index="${hl.carrot_index}"]`);
+                pulseElement(slotEl, 'card-shake', 460);
+                const toRect = postRects.opponents[hl.player_id] || slotEl?.getBoundingClientRect?.();
+                animateCardFlight(deckRect, toRect, '', 'card-back');
+            }
+        }, idx * 220);
+    });
+}
+
 async function acknowledgePeek() {
+    const myPlayer = gameState?.players?.find(p => p.id === playerId);
+    const hasServerPeeks = myPlayer?.carrots?.some(c => c.peeking);
+    if (!hasServerPeeks) {
+        clearTempPeek(true);
+        return;
+    }
     try {
+        clearTempPeek(false);
         await apiCall('/acknowledge-peek/', 'POST', { player_id: playerId });
         await refreshGameState();
     } catch (error) {
@@ -804,6 +1103,7 @@ async function drawFromDeck() {
     if (!gameState || gameState.current_player_id !== playerId || gameState.turn_phase !== 'draw') {
         return;
     }
+    clearTempPeek(false);
     try {
         await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'deck' });
         await refreshGameState();
@@ -817,6 +1117,7 @@ async function drawFromDiscard() {
         return;
     }
     if (!gameState.discard_pile) return;
+    clearTempPeek(false);
     try {
         await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'discard' });
         await refreshGameState();
@@ -831,7 +1132,6 @@ async function discardCard() {
     }
     try {
         await apiCall('/discard-card/', 'POST', { player_id: playerId, hand_card_index: 0 });
-        powerModalDismissed = false;
         await refreshGameState();
     } catch (error) {
         showToast(error.message, 'error');
@@ -841,27 +1141,76 @@ async function discardCard() {
 function toggleSnapMode() {
     if (!gameState?.match_open) return;
     snapMode = !snapMode;
+    lastBoardRenderKey = '';
     updateUI();
 }
 
+function handleBoardSwapClick(targetPlayerId, carrotIndex) {
+    const existingIdx = swapSelections.findIndex(
+        s => s.playerId === targetPlayerId && s.carrotIndex === carrotIndex
+    );
+    if (existingIdx !== -1) {
+        swapSelections.splice(existingIdx, 1);
+        lastBoardRenderKey = '';
+        updateUI();
+        return;
+    }
+
+    const p = gameState.players.find(pl => pl.id === targetPlayerId);
+    swapSelections.push({
+        playerId: targetPlayerId,
+        playerName: p ? p.name : `Player ${targetPlayerId}`,
+        carrotIndex,
+    });
+
+    if (swapSelections.length === 1) {
+        lastBoardRenderKey = '';
+        updateUI();
+    } else if (swapSelections.length >= 2) {
+        executePowerNine();
+    }
+}
+
 async function handleMyCarrotClick(carrotIndex) {
-    if (snapMode && gameState?.match_open) {
+    if (!gameState) return;
+    if (snapMode && gameState.match_open) {
         await executeMatch(carrotIndex);
         return;
     }
 
-    if (gameState?.current_player_id === playerId && gameState?.turn_phase === 'action') {
+    if (gameState.current_player_id !== playerId) return;
+
+    if (gameState.turn_phase === 'action') {
         try {
             await apiCall('/replace-carrot/', 'POST', {
                 player_id: playerId,
                 hand_card_index: 0,
                 carrot_index: carrotIndex,
             });
-            powerModalDismissed = false;
             await refreshGameState();
         } catch (error) {
             showToast(error.message, 'error');
         }
+        return;
+    }
+
+    if (gameState.turn_phase === 'power') {
+        if (gameState.pending_power === '7') {
+            await usePowerSeven(carrotIndex);
+        } else if (gameState.pending_power === '9') {
+            handleBoardSwapClick(playerId, carrotIndex);
+        }
+    }
+}
+
+async function handleOpponentCarrotClick(targetPlayerId, carrotIndex) {
+    if (!gameState || snapMode) return;
+    if (gameState.current_player_id !== playerId || gameState.turn_phase !== 'power') return;
+
+    if (gameState.pending_power === '8') {
+        await usePowerEight(targetPlayerId, carrotIndex);
+    } else if (gameState.pending_power === '9') {
+        handleBoardSwapClick(targetPlayerId, carrotIndex);
     }
 }
 
@@ -878,6 +1227,9 @@ async function executeMatch(carrotIndex) {
         if (result.matched) {
             showToast(`⚡ Matched ${cardText}! You shed carrot #${carrotIndex + 1}.`, 'success');
         } else {
+            if (result.revealed_card) {
+                setTempPeek(playerId, carrotIndex, result.revealed_card, 'MISSED', true);
+            }
             showToast(`❌ Flipped ${cardText} — no match! +${result.penalties_added} penalty carrot(s).`, 'error');
         }
         await refreshGameState();
@@ -887,49 +1239,6 @@ async function executeMatch(carrotIndex) {
     }
 }
 
-function reopenPendingPower() {
-    powerModalDismissed = false;
-    openPendingPowerModal();
-}
-
-function openPendingPowerModal() {
-    const power = gameState?.pending_power;
-    if (!power) return;
-
-    if (power === '7') showPowerSevenModal();
-    else if (power === '8') showPowerEightModal();
-    else if (power === '9') showPowerNineModal();
-}
-
-function showPowerSevenModal() {
-    const modal = document.getElementById('power-modal');
-    const title = document.getElementById('power-modal-title');
-    const body = document.getElementById('power-modal-body');
-    const actions = document.getElementById('power-modal-actions');
-
-    const myPlayer = gameState.players.find(p => p.id === playerId);
-    modal.dataset.mode = 'pending-power';
-    modal.dataset.power = '7';
-    title.textContent = 'Power 7 — Peek at Your Carrot';
-    body.innerHTML = (!myPlayer || myPlayer.active_carrot_count === 0)
-        ? `<p style="text-align: center; color: var(--text-muted);">No carrots left to peek — click Skip Power.</p>`
-        : `
-            <p style="text-align: center; color: var(--text-muted); margin-bottom: 14px;">Select one of your carrots to privately peek at:</p>
-            <div class="target-carrots-row" style="justify-content: center;">
-                ${myPlayer.carrots.map((c, i) => c.empty ? '' : `
-                    <div class="card card-back mini-card interactive" onclick="usePowerSeven(${i})">
-                        <span class="slot-badge">#${i + 1}</span>
-                    </div>
-                `).join('')}
-            </div>
-        `;
-    actions.innerHTML = `
-        <button type="button" onclick="skipPower()" class="btn ghost">Skip Power</button>
-        <button type="button" onclick="dismissPowerModal()" class="btn secondary">Minimize</button>
-    `;
-    modal.style.display = 'flex';
-}
-
 async function usePowerSeven(carrotIndex) {
     try {
         const result = await apiCall('/use-power/', 'POST', {
@@ -937,168 +1246,43 @@ async function usePowerSeven(carrotIndex) {
             power: '7',
             target_carrot_index: carrotIndex,
         });
-        powerModalDismissed = false;
-        showPowerRevealModal('Power 7 — Private Peek', `Your carrot #${carrotIndex + 1} is:`, result.carrot);
+        if (result.carrot) {
+            setTempPeek(playerId, carrotIndex, result.carrot, 'PEEK', false);
+        }
         await refreshGameState();
     } catch (error) {
         showToast(error.message, 'error');
     }
 }
 
-function showPowerEightModal() {
-    const modal = document.getElementById('power-modal');
-    const title = document.getElementById('power-modal-title');
-    const body = document.getElementById('power-modal-body');
-    const actions = document.getElementById('power-modal-actions');
-
-    const opponents = gameState.players.filter(p => p.id !== playerId && p.active_carrot_count > 0);
-    modal.dataset.mode = 'pending-power';
-    modal.dataset.power = '8';
-    title.textContent = "Power 8 — Peek at Opponent's Carrot";
-    body.innerHTML = opponents.length === 0
-        ? `<p style="text-align: center; color: var(--text-muted);">No opponent carrots available to peek.</p>`
-        : `
-            <p style="text-align: center; color: var(--text-muted); margin-bottom: 10px;">Select an opponent's carrot to privately inspect:</p>
-            ${opponents.map(p => `
-                <div class="target-option">
-                    <strong>${escapeHtml(p.name)}</strong>
-                    <div class="target-carrots-row">
-                        ${p.carrots.map((c, i) => c.empty ? '' : `
-                            <div class="card card-back mini-card interactive" onclick="usePowerEight(${p.id}, ${i})">
-                                <span class="slot-badge">#${i + 1}</span>
-                            </div>
-                        `).join('')}
-                    </div>
-                </div>
-            `).join('')}
-        `;
-    actions.innerHTML = `
-        <button type="button" onclick="skipPower()" class="btn ghost">Skip Power</button>
-        <button type="button" onclick="dismissPowerModal()" class="btn secondary">Minimize</button>
-    `;
-    modal.style.display = 'flex';
-}
-
 async function usePowerEight(targetPlayerId, carrotIndex) {
     try {
-        const target = gameState.players.find(p => p.id === targetPlayerId);
         const result = await apiCall('/use-power/', 'POST', {
             player_id: playerId,
             power: '8',
             target_player_id: targetPlayerId,
             target_carrot_index: carrotIndex,
         });
-        powerModalDismissed = false;
-        showPowerRevealModal(
-            'Power 8 — Private Peek',
-            `${target ? target.name : 'Opponent'}'s carrot #${carrotIndex + 1} is:`,
-            result.carrot
-        );
+        if (result.carrot) {
+            setTempPeek(targetPlayerId, carrotIndex, result.carrot, 'PEEK', false);
+        }
         await refreshGameState();
     } catch (error) {
         showToast(error.message, 'error');
     }
 }
 
-function showPowerNineModal() {
-    swapSelections = [];
-    const modal = document.getElementById('power-modal');
-    const title = document.getElementById('power-modal-title');
-    const body = document.getElementById('power-modal-body');
-    const actions = document.getElementById('power-modal-actions');
-
-    const totalCarrots = gameState.players.reduce((sum, p) => sum + (p.active_carrot_count || 0), 0);
-    modal.dataset.mode = 'pending-power';
-    modal.dataset.power = '9';
-    title.textContent = 'Power 9 — Blind Swap Two Carrots';
-    if (totalCarrots < 2) {
-        body.innerHTML = `<p style="text-align: center; color: var(--text-muted);">Fewer than 2 carrots on the table — click Skip Power.</p>`;
-        actions.innerHTML = `
-            <button type="button" onclick="skipPower()" class="btn ghost">Skip Power</button>
-            <button type="button" onclick="dismissPowerModal()" class="btn secondary">Minimize</button>
-        `;
-        modal.style.display = 'flex';
-        return;
-    }
-
-    body.innerHTML = `
-        <p style="text-align: center; color: var(--text-muted); margin-bottom: 10px;">Pick any two carrots on the table to swap without looking:</p>
-        <div id="swap-summary" class="target-option" style="text-align: center;">Pick first carrot...</div>
-        <div id="all-carrots"></div>
-    `;
-    actions.innerHTML = `
-        <button type="button" onclick="resetSwapSelection()" class="btn ghost">Clear Selection</button>
-        <button type="button" onclick="skipPower()" class="btn ghost">Skip Power</button>
-        <button type="button" onclick="dismissPowerModal()" class="btn secondary">Minimize</button>
-    `;
-    renderAllCarrotsForSwap();
-    modal.style.display = 'flex';
-}
-
-function renderAllCarrotsForSwap() {
-    const container = document.getElementById('all-carrots');
-    const summary = document.getElementById('swap-summary');
-    if (!container) return;
-
-    if (summary) {
-        if (swapSelections.length === 0) {
-            summary.textContent = 'Pick first carrot...';
-        } else {
-            const s = swapSelections[0];
-            summary.innerHTML = `Selected <strong>${escapeHtml(s.playerName)} #${s.carrotIndex + 1}</strong> — now pick second carrot...`;
-        }
-    }
-
-    container.innerHTML = gameState.players
-        .filter(p => p.active_carrot_count > 0)
-        .map(p => `
-            <div class="target-option">
-                <strong>${escapeHtml(p.name)}${p.id === playerId ? ' (you)' : ''}</strong>
-                <div class="target-carrots-row">
-                    ${p.carrots.map((c, i) => {
-                        if (c.empty) return '';
-                        const isPicked = swapSelections.some(s => s.playerId === p.id && s.carrotIndex === i);
-                        return `
-                            <div class="card card-back mini-card interactive ${isPicked ? 'selected' : ''}"
-                                 onclick="selectSwapCarrot(${p.id}, ${i})">
-                                <span class="slot-badge">#${i + 1}</span>
-                            </div>
-                        `;
-                    }).join('')}
-                </div>
-            </div>
-        `).join('');
-}
-
 function resetSwapSelection() {
     swapSelections = [];
-    renderAllCarrotsForSwap();
-}
-
-function selectSwapCarrot(selPlayerId, carrotIndex) {
-    if (swapSelections.length === 1 && swapSelections[0].playerId === selPlayerId && swapSelections[0].carrotIndex === carrotIndex) {
-        resetSwapSelection();
-        return;
-    }
-
-    const p = gameState.players.find(pl => pl.id === selPlayerId);
-    swapSelections.push({
-        playerId: selPlayerId,
-        playerName: p ? p.name : `Player ${selPlayerId}`,
-        carrotIndex,
-    });
-
-    if (swapSelections.length === 1) {
-        renderAllCarrotsForSwap();
-    } else if (swapSelections.length >= 2) {
-        executePowerNine();
-    }
+    lastBoardRenderKey = '';
+    updateUI();
 }
 
 async function executePowerNine() {
     const first = swapSelections[0];
     const second = swapSelections[1];
-    closePowerModal();
+    swapSelections = [];
+    lastBoardRenderKey = '';
 
     try {
         await apiCall('/use-power/', 'POST', {
@@ -1113,43 +1297,13 @@ async function executePowerNine() {
         await refreshGameState();
     } catch (error) {
         showToast(error.message, 'error');
+        await refreshGameState();
     }
 }
 
-function showPowerRevealModal(heading, subtitle, carrot) {
-    const modal = document.getElementById('power-modal');
-    const title = document.getElementById('power-modal-title');
-    const body = document.getElementById('power-modal-body');
-    const actions = document.getElementById('power-modal-actions');
-
-    modal.dataset.mode = 'reveal';
-    modal.dataset.power = '';
-    title.textContent = heading;
-    body.innerHTML = `
-        <p style="text-align: center; color: var(--text-muted); margin-bottom: 14px;">${escapeHtml(subtitle)}</p>
-        <div class="card face-up ${escapeHtml(carrot?.suit || '')}" style="margin: 0 auto;">
-            ${carrot ? renderCardInner(carrot) : 'Empty'}
-        </div>
-    `;
-    actions.innerHTML = `<button type="button" onclick="closePowerModal()" class="btn primary">Got It</button>`;
-    modal.style.display = 'flex';
-}
-
-function dismissPowerModal() {
-    powerModalDismissed = true;
-    closePowerModal();
-}
-
-function closePowerModal() {
-    const modal = document.getElementById('power-modal');
-    modal.style.display = 'none';
-    modal.dataset.mode = '';
-    modal.dataset.power = '';
-    swapSelections = [];
-}
-
 async function skipPower() {
-    closePowerModal();
+    swapSelections = [];
+    lastBoardRenderKey = '';
     try {
         await apiCall('/skip-power/', 'POST', { player_id: playerId });
         await refreshGameState();
@@ -1159,6 +1313,7 @@ async function skipPower() {
 }
 
 async function endTurn() {
+    clearTempPeek(false);
     try {
         await apiCall('/end-turn/', 'POST', { player_id: playerId });
         await refreshGameState();
@@ -1168,9 +1323,10 @@ async function endTurn() {
 }
 
 async function claimCooked() {
+    clearTempPeek(false);
     try {
         await apiCall('/claim-cooked/', 'POST', { player_id: playerId });
-        showToast('🔥 You claimed Cooked! Everyone else gets one final turn.', 'info');
+        showToast('🔥 You claimed Cooked! Everyone (including you) gets one final turn.', 'info');
         await refreshGameState();
     } catch (error) {
         showToast(error.message, 'error');
@@ -1179,7 +1335,7 @@ async function claimCooked() {
 
 async function showGameOver() {
     stopAiTimer();
-    closePowerModal();
+    clearTempPeek(false);
     try {
         const result = await apiCall(`/scores/${roomCode}/`);
         const winners = result.scores.filter(s => s.is_winner);
@@ -1242,7 +1398,7 @@ function backToLobby() {
     stopPolling();
     stopAiTimer();
     aiStepInFlight = false;
-    closePowerModal();
+    clearTempPeek(false);
     clearSession();
     playerId = null;
     playerToken = null;
@@ -1250,9 +1406,11 @@ function backToLobby() {
     isHost = false;
     gameState = null;
     snapMode = false;
-    powerModalDismissed = false;
     swapSelections = [];
     lastSeenLogId = 0;
+    lastAnimatedLogId = 0;
+    lastBoardRenderKey = '';
+    lastTurnPlayerId = null;
 
     showScreen('lobby-screen');
 }
@@ -1285,12 +1443,11 @@ document.addEventListener('DOMContentLoaded', () => {
             closeRulesModal();
             if (snapMode) {
                 snapMode = false;
+                lastBoardRenderKey = '';
                 updateUI();
             }
-            const modal = document.getElementById('power-modal');
-            if (modal && modal.style.display === 'flex') {
-                if (modal.dataset.mode === 'pending-power') dismissPowerModal();
-                else closePowerModal();
+            if (swapSelections.length > 0) {
+                resetSwapSelection();
             }
         }
     });

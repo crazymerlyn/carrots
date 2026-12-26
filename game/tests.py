@@ -399,10 +399,20 @@ class TestCookedAndScoring(TestCase):
         self.p1.save()
         self.p2.save()
 
-        self.room.deck = [make_card('2', 'diamonds')]
+        self.room.deck = [make_card('2', 'diamonds'), make_card('6', 'spades')]
         self.room.save()
+        self.p2.refresh_from_db()
         game_logic.draw_from_deck(self.p2)
         game_logic.discard_from_hand(self.p2)
+
+        # After p2's turn, p0 (the claimant!) still gets the final turn of the game
+        self.room.refresh_from_db()
+        self.assertEqual(self.room.state, 'playing')
+        self.assertEqual(self.room.current_turn_index, 0)
+
+        self.p0.refresh_from_db()
+        game_logic.draw_from_deck(self.p0)
+        game_logic.discard_from_hand(self.p0)
 
         self.room.refresh_from_db()
         self.p2.refresh_from_db()
@@ -578,7 +588,28 @@ class TestAPIFlowAndPrivacy(TestCase):
         )
         self.assertEqual(r.status_code, 200)
 
-        # Game finished after Bob's final turn
+        # After Bob's turn, Alice (who claimed cooked) gets her final turn!
+        mid_state = self.client.get(f'/api/game-state/{self.room_code}/').json()
+        self.assertEqual(mid_state['state'], 'playing')
+        self.assertEqual(mid_state['current_player_id'], self.alice['player_id'])
+        self.assertTrue(mid_state['is_final_turn'])
+
+        # Alice takes her final turn: draws 4♠ and discards it -> game finishes
+        self.client.post(
+            '/api/draw-card/',
+            data=json.dumps({'player_id': self.alice['player_id'], 'source': 'deck'}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=self.alice['player_token'],
+        )
+        r = self.client.post(
+            '/api/discard-card/',
+            data=json.dumps({'player_id': self.alice['player_id']}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=self.alice['player_token'],
+        )
+        self.assertEqual(r.status_code, 200)
+
+        # Game finished after Alice's final turn
         scores_resp = self.client.get(f'/api/scores/{self.room_code}/')
         self.assertEqual(scores_resp.status_code, 200)
         scores_data = scores_resp.json()
@@ -803,7 +834,13 @@ class TestValidationAndTies(TestCase):
         room.current_turn_index = 1
         room.save()
 
-        # Advancing from p1 back to p0 ends game with a 5-5 tie
+        # Advancing from p1 to p0 gives p0 (the claimant) their final turn
+        game_logic.get_next_turn(room)
+        room.refresh_from_db()
+        self.assertEqual(room.state, 'playing')
+        self.assertEqual(room.current_turn_index, 0)
+
+        # Advancing from p0 after their final turn ends the game with a 5-5 tie
         game_logic.get_next_turn(room)
         room.refresh_from_db()
         p0.refresh_from_db()
