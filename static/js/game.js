@@ -4,10 +4,15 @@ let roomCode = null;
 let isHost = false;
 let gameState = null;
 let pollTimer = null;
+let aiStepTimer = null;
+let aiStepInFlight = false;
 let snapMode = false;
 let powerModalDismissed = false;
 let swapSelections = [];
 let lastSeenLogId = 0;
+let activeLobbyTab = 'solo';
+let soloNumBots = 2;
+let soloDifficulty = 'medium';
 
 const API_BASE = '/api';
 const STORAGE_PREFIX = 'carrots_';
@@ -102,6 +107,52 @@ function stopPolling() {
         clearTimeout(pollTimer);
         pollTimer = null;
     }
+    stopAiTimer();
+}
+
+function stopAiTimer() {
+    if (aiStepTimer) {
+        clearTimeout(aiStepTimer);
+        aiStepTimer = null;
+    }
+}
+
+function maybeScheduleAiStep() {
+    if (!gameState || gameState.state !== 'playing' || snapMode) {
+        stopAiTimer();
+        return;
+    }
+    const current = gameState.players.find(p => p.id === gameState.current_player_id);
+    if (!current || !current.is_ai) {
+        stopAiTimer();
+        return;
+    }
+    if (aiStepTimer || aiStepInFlight) {
+        return;
+    }
+    const delay = gameState.match_open ? 1600 : 900;
+    const expectedId = current.id;
+    aiStepTimer = setTimeout(() => {
+        aiStepTimer = null;
+        triggerAiStep(expectedId);
+    }, delay);
+}
+
+async function triggerAiStep(expectedPlayerId) {
+    if (aiStepInFlight || !roomCode || !playerId) return;
+    aiStepInFlight = true;
+    try {
+        await apiCall('/ai-step/', 'POST', {
+            player_id: playerId,
+            expected_player_id: expectedPlayerId,
+        });
+        await refreshGameState();
+    } catch (error) {
+        console.error('AI step error:', error);
+    } finally {
+        aiStepInFlight = false;
+        maybeScheduleAiStep();
+    }
 }
 
 function schedulePoll(delayMs = 2000) {
@@ -155,6 +206,7 @@ async function tryReconnect() {
     const params = new URLSearchParams(window.location.search);
     const urlRoom = params.get('room');
     if (urlRoom) {
+        switchLobbyTab('multi');
         const codeInput = document.getElementById('room-code-input');
         if (codeInput) codeInput.value = urlRoom.trim().toUpperCase().slice(0, 6);
     }
@@ -207,6 +259,79 @@ function showWaitingScreen() {
     document.getElementById('waiting-msg').style.display = isHost ? 'none' : 'block';
     showScreen('waiting-screen');
     updateUI();
+}
+
+function switchLobbyTab(tab) {
+    activeLobbyTab = tab;
+    document.getElementById('tab-solo')?.classList.toggle('active', tab === 'solo');
+    document.getElementById('tab-multi')?.classList.toggle('active', tab === 'multi');
+    document.getElementById('panel-solo')?.classList.toggle('active', tab === 'solo');
+    document.getElementById('panel-multi')?.classList.toggle('active', tab === 'multi');
+}
+
+function selectSoloBots(count) {
+    soloNumBots = count;
+    document.querySelectorAll('#solo-bots-group .seg-btn').forEach(btn => {
+        btn.classList.toggle('active', Number(btn.dataset.bots) === count);
+    });
+}
+
+function selectSoloDifficulty(diff) {
+    soloDifficulty = diff;
+    document.querySelectorAll('#solo-diff-group .seg-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.diff === diff);
+    });
+}
+
+async function createSoloGame() {
+    const name = document.getElementById('player-name').value.trim();
+    if (!name) {
+        showToast('Please enter your name', 'error');
+        return;
+    }
+
+    try {
+        const result = await apiCall('/create-solo-game/', 'POST', {
+            name,
+            num_bots: soloNumBots,
+            difficulty: soloDifficulty,
+        });
+        playerId = result.player_id;
+        playerToken = result.player_token;
+        roomCode = result.room_code;
+        isHost = true;
+        lastSeenLogId = 0;
+
+        saveSession();
+        await refreshGameState();
+        showScreen('game-screen');
+        schedulePoll(2000);
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function addBot() {
+    const select = document.getElementById('bot-difficulty-select');
+    const difficulty = select ? select.value : 'medium';
+    try {
+        await apiCall('/add-bot/', 'POST', { player_id: playerId, difficulty });
+        await refreshGameState();
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function removeBot(botPlayerId) {
+    try {
+        await apiCall('/remove-bot/', 'POST', {
+            player_id: playerId,
+            bot_player_id: botPlayerId,
+        });
+        await refreshGameState();
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
 }
 
 async function createRoom() {
@@ -316,6 +441,8 @@ function updateWaitingRoom() {
     const playersList = document.getElementById('players-list');
     const countBadge = document.getElementById('player-count-badge');
     const startBtn = document.getElementById('start-btn');
+    const botControls = document.getElementById('bot-controls');
+    const addBotBtn = document.getElementById('add-bot-btn');
 
     if (countBadge) {
         countBadge.textContent = `${gameState.players.length} / 8`;
@@ -327,14 +454,24 @@ function updateWaitingRoom() {
             ? 'Need at least 2 players...'
             : 'Start Game';
     }
+    if (botControls) {
+        botControls.style.display = isHost ? 'flex' : 'none';
+    }
+    if (addBotBtn) {
+        addBotBtn.disabled = gameState.players.length >= 8;
+    }
 
     playersList.innerHTML = gameState.players.map(p => `
         <div class="player-item">
             <div class="player-item-left">
                 <div class="position">${p.position + 1}</div>
-                <span>${escapeHtml(p.name)}${p.id === playerId ? ' (you)' : ''}</span>
+                <span>${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${p.id === playerId ? ' (you)' : ''}</span>
             </div>
-            ${p.position === 0 ? '<span class="host-tag">HOST</span>' : ''}
+            <div>
+                ${p.position === 0 ? '<span class="host-tag">HOST</span>' : ''}
+                ${p.is_ai ? `<span class="bot-tag">${escapeHtml(p.ai_difficulty || 'medium')}</span>` : ''}
+                ${isHost && p.is_ai ? `<button type="button" class="remove-bot-btn" onclick="removeBot(${p.id})">✕</button>` : ''}
+            </div>
         </div>
     `).join('');
 }
@@ -433,6 +570,8 @@ function updateGameBoard() {
             closePowerModal();
         }
     }
+
+    maybeScheduleAiStep();
 }
 
 function updatePhaseBanner(isMyTurn, phase, currentPlayer) {
@@ -481,7 +620,7 @@ function updateOpponents(highlights) {
         return `
             <div class="opponent ${isTheirTurn ? 'active-turn' : ''}" data-player-id="${p.id}">
                 <div class="opponent-header">
-                    <span class="opponent-name">${escapeHtml(p.name)}${cookedIcon}</span>
+                    <span class="opponent-name">${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${cookedIcon}</span>
                     ${winsBadge}
                 </div>
                 <div class="${gridClass}">
@@ -498,7 +637,7 @@ function updateOpponents(highlights) {
                 </div>
                 <div class="opponent-meta">
                     <span>Carrots: ${p.active_carrot_count}</span>
-                    <span>${p.hand_count > 0 ? 'Holding card' : (isTheirTurn ? 'Thinking...' : '')}</span>
+                    <span>${p.hand_count > 0 ? 'Holding card' : (isTheirTurn ? (p.is_ai ? 'AI thinking...' : 'Thinking...') : '')}</span>
                 </div>
             </div>
         `;
@@ -1090,6 +1229,7 @@ async function showGameOver() {
 
 function backToLobby() {
     stopPolling();
+    aiStepInFlight = false;
     closePowerModal();
     clearSession();
     playerId = null;
@@ -1119,7 +1259,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     nameInput?.addEventListener('keydown', e => {
         if (e.key === 'Enter') {
-            if (codeInput?.value.trim()) joinRoom();
+            if (activeLobbyTab === 'solo') createSoloGame();
+            else if (codeInput?.value.trim()) joinRoom();
             else createRoom();
         }
     });

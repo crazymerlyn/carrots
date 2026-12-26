@@ -5,6 +5,7 @@ from importlib import import_module
 
 from .models import Room, Player, create_deck, card_score, card_key, card_label, SUITS, VALUES
 from . import game_logic
+from . import ai_player
 
 
 def make_card(value, suit='hearts'):
@@ -823,3 +824,266 @@ class TestValidationAndTies(TestCase):
             HTTP_X_PLAYER_TOKEN=p1.token,
         )
         self.assertEqual(r.status_code, 400)
+
+
+class TestSoloAndAI(TestCase):
+
+    def setUp(self):
+        self.client = Client()
+
+    def test_create_solo_game_and_privacy(self):
+        # Validation checks
+        self.assertEqual(
+            self.client.post('/api/create-solo-game/', data=json.dumps({'name': '', 'num_bots': 2}), content_type='application/json').status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post('/api/create-solo-game/', data=json.dumps({'name': 'Merlyn', 'num_bots': 8}), content_type='application/json').status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post('/api/create-solo-game/', data=json.dumps({'name': 'Merlyn', 'num_bots': 2, 'difficulty': 'impossible'}), content_type='application/json').status_code,
+            400,
+        )
+
+        r = self.client.post(
+            '/api/create-solo-game/',
+            data=json.dumps({'name': 'Merlyn', 'num_bots': 3, 'difficulty': 'hard'}),
+            content_type='application/json',
+        )
+        self.assertEqual(r.status_code, 200)
+        info = r.json()
+        state = self.client.get(
+            f"/api/game-state/{info['room_code']}/?player_id={info['player_id']}",
+            HTTP_X_PLAYER_TOKEN=info['player_token'],
+        ).json()
+
+        self.assertEqual(state['state'], 'playing')
+        self.assertEqual(len(state['players']), 4)
+        bots = [p for p in state['players'] if p['is_ai']]
+        self.assertEqual(len(bots), 3)
+        for b in bots:
+            self.assertEqual(b['ai_difficulty'], 'hard')
+            self.assertNotIn('ai_memory', b)
+            self.assertTrue(all(c['card'] is None for c in b['carrots']))
+
+        # AI memory initialized ONLY with bottom 2 slots (2 & 3)
+        bot_model = Player.objects.get(id=bots[0]['id'])
+        self.assertEqual(sorted(bot_model.ai_memory['own'].keys()), ['2', '3'])
+
+    def test_add_and_remove_bot_with_position_repacking(self):
+        host = self.client.post(
+            '/api/create-room/',
+            data=json.dumps({'name': 'Host'}),
+            content_type='application/json',
+        ).json()
+        p2 = self.client.post(
+            '/api/join-room/',
+            data=json.dumps({'name': 'Human2', 'room_code': host['room_code']}),
+            content_type='application/json',
+        ).json()
+
+        # Non-host cannot add bot
+        r_forbid = self.client.post(
+            '/api/add-bot/',
+            data=json.dumps({'player_id': p2['player_id'], 'difficulty': 'easy'}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=p2['player_token'],
+        )
+        self.assertEqual(r_forbid.status_code, 400)
+
+        # Host adds 2 bots -> positions 2 and 3
+        b1 = self.client.post(
+            '/api/add-bot/',
+            data=json.dumps({'player_id': host['player_id'], 'difficulty': 'easy'}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=host['player_token'],
+        ).json()
+        b2 = self.client.post(
+            '/api/add-bot/',
+            data=json.dumps({'player_id': host['player_id'], 'difficulty': 'hard'}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=host['player_token'],
+        ).json()
+
+        # Cannot remove human player
+        r_human = self.client.post(
+            '/api/remove-bot/',
+            data=json.dumps({'player_id': host['player_id'], 'bot_player_id': p2['player_id']}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=host['player_token'],
+        )
+        self.assertEqual(r_human.status_code, 400)
+
+        # Remove first bot -> remaining positions repack cleanly to 0, 1, 2
+        r_rem = self.client.post(
+            '/api/remove-bot/',
+            data=json.dumps({'player_id': host['player_id'], 'bot_player_id': b1['bot_id']}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=host['player_token'],
+        )
+        self.assertEqual(r_rem.status_code, 200)
+        positions = list(
+            Room.objects.get(code=host['room_code']).players.order_by('position').values_list('id', 'position')
+        )
+        self.assertEqual(positions, [(host['player_id'], 0), (p2['player_id'], 1), (b2['bot_id'], 2)])
+
+    def test_ai_memory_updates_across_powers_and_swaps(self):
+        room = Room.objects.create()
+        human = Player.objects.create(room=room, name='Human', position=0)
+        bot = Player.objects.create(room=room, name='Pip', position=1, is_ai=True, ai_difficulty='hard')
+        game_logic.start_game(room)
+        room.refresh_from_db()
+        human.refresh_from_db()
+        bot.refresh_from_db()
+
+        # Human replaces slot 0 from discard -> hard AI observes public card
+        room.current_turn_index = 0
+        room.turn_phase = 'draw'
+        room.discard_pile = [make_card('A', 'spades')]
+        room.save()
+        game_logic.draw_from_discard(human)
+        game_logic.replace_carrot(human, 0, 0)
+        bot.refresh_from_db()
+        self.assertEqual(bot.ai_memory['others'][str(human.id)]['0'], make_card('A', 'spades'))
+
+        # Power 9 swap moves bot's memory of human#0 and bot#2 cleanly
+        room.refresh_from_db()
+        room.turn_phase = 'power'
+        room.pending_power = '9'
+        room.save()
+        human.refresh_from_db()
+        bot_card_2 = bot.get_carrot(2)
+        game_logic.use_power_nine(human, human.id, 0, bot.id, 2)
+        bot.refresh_from_db()
+        self.assertEqual(bot.ai_memory['own']['2'], make_card('A', 'spades'))
+        self.assertEqual(bot.ai_memory['others'][str(human.id)]['0'], bot_card_2)
+
+    def test_ai_takes_red_king_from_discard_and_replaces_high_card(self):
+        room = Room.objects.create()
+        human = Player.objects.create(room=room, name='Human', position=0)
+        bot = Player.objects.create(room=room, name='Pip', position=1, is_ai=True, ai_difficulty='medium')
+        game_logic.start_game(room)
+
+        bot.carrots = [make_card('4', 'clubs'), make_card('5', 'clubs'), make_card('Q', 'spades'), make_card('6', 'hearts')]
+        bot.ai_memory = {'own': {'2': make_card('Q', 'spades'), '3': make_card('6', 'hearts')}, 'others': {}}
+        bot.save()
+
+        room.current_turn_index = 1
+        room.turn_phase = 'draw'
+        room.discard_pile = [make_card('K', 'hearts')]
+        room.match_open = False
+        room.save()
+
+        res = ai_player.execute_ai_turn(room, expected_player_id=bot.id)
+        self.assertTrue(res['acted'])
+        bot.refresh_from_db()
+        room.refresh_from_db()
+        # Bot should have replaced Q♠ at slot 2 with K♥ (-1) and discarded Q♠
+        self.assertEqual(bot.get_carrot(2), make_card('K', 'hearts'))
+        self.assertEqual(room.get_top_discard(), make_card('Q', 'spades'))
+        self.assertEqual(bot.ai_memory['own']['2'], make_card('K', 'hearts'))
+
+    def test_ai_snap_and_cooked_and_idempotent_ai_step(self):
+        import random
+        room = Room.objects.create()
+        human = Player.objects.create(room=room, name='Human', position=0)
+        bot = Player.objects.create(room=room, name='Pip', position=1, is_ai=True, ai_difficulty='hard')
+        game_logic.start_game(room)
+
+        # Give bot low known cards + matching 5♣ in slot 2
+        bot.carrots = [make_card('A', 'hearts'), make_card('A', 'diamonds'), make_card('5', 'clubs'), make_card('K', 'hearts')]
+        bot.ai_memory = {
+            'own': {
+                '0': make_card('A', 'hearts'),
+                '1': make_card('A', 'diamonds'),
+                '2': make_card('5', 'clubs'),
+                '3': make_card('K', 'hearts'),
+            },
+            'others': {},
+        }
+        bot.save()
+
+        room.current_turn_index = 1
+        room.turn_phase = 'draw'
+        room.discard_pile = [make_card('5', 'spades')]
+        room.match_open = True
+        room.deck = [make_card('J', 'clubs')]
+        room.save()
+
+        res = ai_player.execute_ai_turn(room, expected_player_id=bot.id, rng=random.Random(1))
+        self.assertTrue(res['acted'])
+        bot.refresh_from_db()
+        room.refresh_from_db()
+        # Bot snapped 5♣ from slot 2, leaving 1+1+(-1)=1 pt -> should claim cooked!
+        self.assertIsNone(bot.get_carrot(2))
+        self.assertTrue(bot.has_claimed_cooked)
+        self.assertEqual(room.current_turn_index, 0)
+
+        # Calling /api/ai-step/ on human turn or stale expected_player_id is a clean no-op
+        r_noop = self.client.post(
+            '/api/ai-step/',
+            data=json.dumps({'player_id': human.id, 'expected_player_id': bot.id}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=human.token,
+        )
+        self.assertEqual(r_noop.status_code, 200)
+        self.assertFalse(r_noop.json()['acted'])
+
+    def test_full_solo_game_to_finish_and_ai_starts_round_two(self):
+        r = self.client.post(
+            '/api/create-solo-game/',
+            data=json.dumps({'name': 'Solo', 'num_bots': 2, 'difficulty': 'medium'}),
+            content_type='application/json',
+        )
+        self.assertEqual(r.status_code, 200)
+        info = r.json()
+        headers = {'HTTP_X_PLAYER_TOKEN': info['player_token']}
+
+        # Play up to 60 turns until someone claims cooked and game finishes
+        for _ in range(60):
+            state = self.client.get(
+                f"/api/game-state/{info['room_code']}/?player_id={info['player_id']}",
+                **headers,
+            ).json()
+            if state['state'] == 'finished':
+                break
+
+            cur_id = state['current_player_id']
+            if cur_id == info['player_id']:
+                # Human draws from deck & discards (or skips power), then claims cooked after turn 1
+                self.client.post('/api/draw-card/', data=json.dumps({'player_id': info['player_id'], 'source': 'deck'}), content_type='application/json', **headers)
+                d = self.client.post('/api/discard-card/', data=json.dumps({'player_id': info['player_id']}), content_type='application/json', **headers).json()
+                if d.get('power_triggered'):
+                    self.client.post('/api/skip-power/', data=json.dumps({'player_id': info['player_id']}), content_type='application/json', **headers)
+                post_state = self.client.get(f"/api/game-state/{info['room_code']}/?player_id={info['player_id']}", **headers).json()
+                if post_state['turn_phase'] == 'end_turn':
+                    if not post_state['cooked_by_id']:
+                        self.client.post('/api/claim-cooked/', data=json.dumps({'player_id': info['player_id']}), content_type='application/json', **headers)
+                    else:
+                        self.client.post('/api/end-turn/', data=json.dumps({'player_id': info['player_id']}), content_type='application/json', **headers)
+            else:
+                step = self.client.post(
+                    '/api/ai-step/',
+                    data=json.dumps({'player_id': info['player_id'], 'expected_player_id': cur_id}),
+                    content_type='application/json',
+                    **headers,
+                )
+                self.assertEqual(step.status_code, 200)
+                self.assertTrue(step.json()['acted'])
+
+        final_state = self.client.get(f"/api/game-state/{info['room_code']}/", **headers).json()
+        self.assertEqual(final_state['state'], 'finished')
+
+        # Play again -> Round 2 starts with Bot 1 (position 1) going first!
+        r2 = self.client.post(
+            '/api/play-again/',
+            data=json.dumps({'player_id': info['player_id']}),
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(r2.status_code, 200)
+        s2 = self.client.get(f"/api/game-state/{info['room_code']}/", **headers).json()
+        self.assertEqual(s2['round_number'], 2)
+        cur2 = next(p for p in s2['players'] if p['id'] == s2['current_player_id'])
+        self.assertTrue(cur2['is_ai'])

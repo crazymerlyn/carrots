@@ -33,12 +33,39 @@
                 <label class="field-label" for="player-name">Player Name</label>
                 <input type="text" id="player-name" placeholder="Enter your name" maxlength="20" autocomplete="off">
 
-                <div class="button-group">
-                    <button type="button" onclick="createRoom()" class="btn primary">Create New Room</button>
-                    <div class="divider"><span>or join an existing table</span></div>
-                    <div class="join-row">
-                        <input type="text" id="room-code-input" placeholder="ROOM CODE" maxlength="6" autocomplete="off" style="text-transform: uppercase;">
-                        <button type="button" onclick="joinRoom()" class="btn secondary">Join</button>
+                <div class="mode-tabs" role="tablist">
+                    <button type="button" id="tab-solo" class="mode-tab active" onclick="switchLobbyTab('solo')">Solo vs AI</button>
+                    <button type="button" id="tab-multi" class="mode-tab" onclick="switchLobbyTab('multi')">Play with Friends</button>
+                </div>
+
+                <div id="panel-solo" class="mode-panel active">
+                    <div class="solo-option">
+                        <span class="field-label">AI Opponents</span>
+                        <div id="solo-bots-group" class="seg-group">
+                            <button type="button" class="seg-btn" data-bots="1" onclick="selectSoloBots(1)">1 Bot</button>
+                            <button type="button" class="seg-btn active" data-bots="2" onclick="selectSoloBots(2)">2 Bots</button>
+                            <button type="button" class="seg-btn" data-bots="3" onclick="selectSoloBots(3)">3 Bots</button>
+                        </div>
+                    </div>
+                    <div class="solo-option">
+                        <span class="field-label">Difficulty</span>
+                        <div id="solo-diff-group" class="seg-group">
+                            <button type="button" class="seg-btn" data-diff="easy" onclick="selectSoloDifficulty('easy')">Easy</button>
+                            <button type="button" class="seg-btn active" data-diff="medium" onclick="selectSoloDifficulty('medium')">Medium</button>
+                            <button type="button" class="seg-btn" data-diff="hard" onclick="selectSoloDifficulty('hard')">Hard</button>
+                        </div>
+                    </div>
+                    <button type="button" onclick="createSoloGame()" class="btn primary full-width">Play Solo vs AI</button>
+                </div>
+
+                <div id="panel-multi" class="mode-panel">
+                    <div class="button-group">
+                        <button type="button" onclick="createRoom()" class="btn primary">Create New Room</button>
+                        <div class="divider"><span>or join an existing table</span></div>
+                        <div class="join-row">
+                            <input type="text" id="room-code-input" placeholder="ROOM CODE" maxlength="6" autocomplete="off" style="text-transform: uppercase;">
+                            <button type="button" onclick="joinRoom()" class="btn secondary">Join</button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -73,6 +100,15 @@
                     <span id="player-count-badge" class="badge">0 / 8</span>
                 </div>
                 <div id="players-list" class="players-list"></div>
+
+                <div id="bot-controls" class="bot-controls" style="display: none;">
+                    <select id="bot-difficulty-select" class="bot-select" aria-label="Bot difficulty">
+                        <option value="easy">Easy AI</option>
+                        <option value="medium" selected>Medium AI</option>
+                        <option value="hard">Hard AI</option>
+                    </select>
+                    <button type="button" id="add-bot-btn" onclick="addBot()" class="btn ghost small">+ Add AI Bot</button>
+                </div>
 
                 <div class="waiting-actions">
                     <button type="button" id="start-btn" onclick="startGame()" class="btn primary" style="display: none;">Start Game</button>

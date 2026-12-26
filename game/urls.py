@@ -3,7 +3,11 @@ from . import views
 
 urlpatterns = [
     path('create-room/', views.create_room, name='create_room'),
+    path('create-solo-game/', views.create_solo_game, name='create_solo_game'),
     path('join-room/', views.join_room, name='join_room'),
+    path('add-bot/', views.add_bot, name='add_bot'),
+    path('remove-bot/', views.remove_bot, name='remove_bot'),
+    path('ai-step/', views.ai_step, name='ai_step'),
     path('start-game/', views.start_game, name='start_game'),
     path('play-again/', views.play_again, name='play_again'),
     path('game-state/<str:room_code>/', views.game_state, name='game_state'),

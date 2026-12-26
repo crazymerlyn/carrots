@@ -6,6 +6,86 @@ POWER_VALUES = ('7', '8', '9')
 MAX_LOG_ENTRIES = 15
 
 
+def _copy_ai_memory(ai):
+    mem = ai.ai_memory or {}
+    own = dict(mem.get('own') or {})
+    others = {k: dict(v) for k, v in (mem.get('others') or {}).items()}
+    return {'own': own, 'others': others}
+
+
+def _ai_forget_slot(room, target_player_id, slot_index):
+    slot_key = str(slot_index)
+    pid_key = str(target_player_id)
+    for ai in room.players.filter(is_ai=True):
+        mem = _copy_ai_memory(ai)
+        changed = False
+        if ai.id == target_player_id:
+            if slot_key in mem['own']:
+                del mem['own'][slot_key]
+                changed = True
+        else:
+            other_map = mem['others'].get(pid_key)
+            if other_map and slot_key in other_map:
+                del other_map[slot_key]
+                changed = True
+        if changed:
+            ai.ai_memory = mem
+            ai.save(update_fields=['ai_memory'])
+
+
+def _ai_observe_public_replace(room, acting_player, slot_index, new_card, from_discard):
+    slot_key = str(slot_index)
+    pid_key = str(acting_player.id)
+    for ai in room.players.filter(is_ai=True):
+        mem = _copy_ai_memory(ai)
+        changed = False
+        if ai.id == acting_player.id:
+            mem['own'][slot_key] = new_card
+            changed = True
+        elif from_discard and ai.ai_difficulty in ('medium', 'hard'):
+            mem['others'].setdefault(pid_key, {})[slot_key] = new_card
+            changed = True
+        else:
+            other_map = mem['others'].get(pid_key)
+            if other_map and slot_key in other_map:
+                del other_map[slot_key]
+                changed = True
+        if changed:
+            ai.ai_memory = mem
+            ai.save(update_fields=['ai_memory'])
+
+
+def _ai_observe_swap(room, p1_id, i1, p2_id, i2):
+    k1 = str(i1)
+    k2 = str(i2)
+    p1_key = str(p1_id)
+    p2_key = str(p2_id)
+    for ai in room.players.filter(is_ai=True):
+        mem = _copy_ai_memory(ai)
+        v1 = mem['own'].get(k1) if ai.id == p1_id else mem['others'].get(p1_key, {}).get(k1)
+        v2 = mem['own'].get(k2) if ai.id == p2_id else mem['others'].get(p2_key, {}).get(k2)
+        if v1 is None and v2 is None:
+            continue
+
+        def _set_slot(pid, pid_k, slot_k, val):
+            if pid == ai.id:
+                if val is None:
+                    mem['own'].pop(slot_k, None)
+                else:
+                    mem['own'][slot_k] = val
+            else:
+                if val is None:
+                    if pid_k in mem['others']:
+                        mem['others'][pid_k].pop(slot_k, None)
+                else:
+                    mem['others'].setdefault(pid_k, {})[slot_k] = val
+
+        _set_slot(p1_id, p1_key, k1, v2)
+        _set_slot(p2_id, p2_key, k2, v1)
+        ai.ai_memory = mem
+        ai.save(update_fields=['ai_memory'])
+
+
 def _append_log(room, event_type, message, highlights=None):
     log = list(room.action_log or [])
     next_id = (log[-1]['id'] + 1) if log else 1
@@ -103,6 +183,13 @@ def start_game(room, increment_round=False):
         player.peekable_slots = [2, 3]
         player.hand = []
         player.has_claimed_cooked = False
+        if player.is_ai:
+            player.ai_memory = {
+                'own': {'2': dealt[2], '3': dealt[3]},
+                'others': {},
+            }
+        else:
+            player.ai_memory = {}
         player.save()
 
     starter = deck.pop() if deck else None
@@ -257,6 +344,7 @@ def replace_carrot(player, hand_card_index, carrot_index):
     player.set_carrot(carrot_index, new_card)
     player.set_visible(carrot_index, False)
 
+    was_from_discard = (room.drawn_source == 'discard')
     discard_pile = list(room.discard_pile)
     discard_pile.append(old_card)
     room.discard_pile = discard_pile
@@ -270,6 +358,9 @@ def replace_carrot(player, hand_card_index, carrot_index):
     )
 
     player.save()
+    _ai_observe_public_replace(room, player, carrot_index, new_card, from_discard=was_from_discard)
+    if player.is_ai:
+        player.refresh_from_db(fields=['ai_memory'])
     if old_card['value'] in POWER_VALUES:
         room.turn_phase = 'power'
         room.pending_power = old_card['value']
@@ -299,6 +390,12 @@ def use_power_seven(player, target_carrot_index):
     carrot = carrots[target_carrot_index]
     if carrot is None:
         return None, "No carrot at that position"
+
+    if player.is_ai:
+        mem = _copy_ai_memory(player)
+        mem['own'][str(target_carrot_index)] = carrot
+        player.ai_memory = mem
+        player.save(update_fields=['ai_memory'])
 
     _append_log(
         room,
@@ -333,6 +430,12 @@ def use_power_eight(player, target_player_id, target_carrot_index):
     carrot = carrots[target_carrot_index]
     if carrot is None:
         return None, "No carrot at that position"
+
+    if player.is_ai:
+        mem = _copy_ai_memory(player)
+        mem['others'].setdefault(str(target_player.id), {})[str(target_carrot_index)] = carrot
+        player.ai_memory = mem
+        player.save(update_fields=['ai_memory'])
 
     _append_log(
         room,
@@ -401,6 +504,7 @@ def use_power_nine(player, carrot1_player_id, carrot1_index, carrot2_player_id, 
         player1.save()
         player2.save()
 
+    _ai_observe_swap(room, player1.id, carrot1_index, player2.id, carrot2_index)
     _append_log(
         room,
         'power_9',
@@ -509,6 +613,9 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
     if carrot['value'] == top_discard['value']:
         player.set_carrot(carrot_index, None)
         player.save()
+        _ai_forget_slot(room, player.id, carrot_index)
+        if player.is_ai:
+            player.refresh_from_db(fields=['ai_memory'])
 
         discard_pile = list(room.discard_pile)
         discard_pile.append(carrot)

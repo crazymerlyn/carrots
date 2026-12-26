@@ -101,6 +101,12 @@ class Room(models.Model):
 
 
 class Player(models.Model):
+    AI_DIFFICULTY_CHOICES = [
+        ('easy', 'Easy'),
+        ('medium', 'Medium'),
+        ('hard', 'Hard'),
+    ]
+
     room = models.ForeignKey(Room, on_delete=models.CASCADE, related_name='players')
     name = models.CharField(max_length=50)
     position = models.IntegerField()
@@ -123,6 +129,9 @@ class Player(models.Model):
     has_claimed_cooked = models.BooleanField(default=False)
     token = models.CharField(max_length=64, blank=True, default=generate_player_token)
     wins = models.IntegerField(default=0)
+    is_ai = models.BooleanField(default=False)
+    ai_difficulty = models.CharField(max_length=10, choices=AI_DIFFICULTY_CHOICES, default='medium')
+    ai_memory = models.JSONField(default=dict)
 
     class Meta:
         unique_together = ['room', 'position']

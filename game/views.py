@@ -8,6 +8,7 @@ from django.views.decorators.http import require_http_methods
 
 from .models import Room, Player
 from . import game_logic
+from . import ai_player
 
 
 def json_error(message, status=400):
@@ -80,6 +81,162 @@ def create_room(request):
         'player_token': player.token,
         'position': player.position,
     })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def create_solo_game(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    player_name = str(data.get('name', '')).strip()[:20]
+    if not player_name:
+        return json_error("Name is required")
+
+    raw_bots = data.get('num_bots', 2)
+    num_bots = _parse_int(raw_bots)
+    if num_bots is None or num_bots < 1 or num_bots > 7:
+        return json_error("Number of AI opponents must be between 1 and 7")
+
+    difficulty = str(data.get('difficulty', 'medium')).strip().lower()
+    if difficulty not in ('easy', 'medium', 'hard'):
+        return json_error("Difficulty must be easy, medium, or hard")
+
+    with transaction.atomic():
+        room = Room.objects.create()
+        host = Player.objects.create(
+            room=room,
+            name=player_name,
+            position=0,
+            is_ai=False,
+        )
+        for pos in range(1, num_bots + 1):
+            Player.objects.create(
+                room=room,
+                name=ai_player.pick_bot_name(room),
+                position=pos,
+                is_ai=True,
+                ai_difficulty=difficulty,
+            )
+        game_logic.start_game(room, increment_round=False)
+
+    return JsonResponse({
+        'room_code': room.code,
+        'player_id': host.id,
+        'player_token': host.token,
+        'position': host.position,
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def add_bot(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    difficulty = str(data.get('difficulty', 'medium')).strip().lower()
+    if difficulty not in ('easy', 'medium', 'hard'):
+        return json_error("Difficulty must be easy, medium, or hard")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        room = player.room
+        if room.state != 'waiting':
+            return json_error("Can only add bots in the waiting room")
+
+        if player.position != 0:
+            return json_error("Only the host can add bots")
+
+        existing_count = room.players.count()
+        if existing_count >= 8:
+            return json_error("Room is full")
+
+        bot = Player.objects.create(
+            room=room,
+            name=ai_player.pick_bot_name(room),
+            position=existing_count,
+            is_ai=True,
+            ai_difficulty=difficulty,
+        )
+
+    return JsonResponse({
+        'bot_id': bot.id,
+        'name': bot.name,
+        'position': bot.position,
+        'ai_difficulty': bot.ai_difficulty,
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def remove_bot(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    bot_id = _parse_int(data.get('bot_player_id'))
+    if bot_id is None:
+        return json_error("Bot player ID required")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        room = player.room
+        if room.state != 'waiting':
+            return json_error("Can only remove bots in the waiting room")
+
+        if player.position != 0:
+            return json_error("Only the host can remove bots")
+
+        try:
+            bot = Player.objects.get(id=bot_id, room=room)
+        except Player.DoesNotExist:
+            return json_error("Bot not found")
+
+        if not bot.is_ai:
+            return json_error("Cannot remove a human player")
+
+        bot.delete()
+        for idx, remaining in enumerate(room.players.all().order_by('position')):
+            if remaining.position != idx:
+                remaining.position = idx
+                remaining.save(update_fields=['position'])
+
+    return JsonResponse({'status': 'bot removed'})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def ai_step(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    raw_expected = data.get('expected_player_id')
+    expected_player_id = _parse_int(raw_expected) if raw_expected is not None else None
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        result = ai_player.execute_ai_turn(
+            player.room,
+            expected_player_id=expected_player_id,
+        )
+
+    return JsonResponse(result)
 
 
 @csrf_exempt
@@ -235,6 +392,8 @@ def game_state(request, room_code):
             'hand_count': len(player.hand),
             'has_claimed_cooked': player.has_claimed_cooked,
             'wins': player.wins or 0,
+            'is_ai': player.is_ai,
+            'ai_difficulty': player.ai_difficulty if player.is_ai else None,
         }
         if is_owner:
             player_data['hand'] = player.hand

@@ -1,0 +1,310 @@
+import random
+
+from .models import card_score
+from . import game_logic
+
+
+BOT_NAMES = ['Pip', 'Bramble', 'Clover', 'Hazel', 'Mochi', 'Ziggy', 'Truffle']
+
+DIFFICULTY_CONFIG = {
+    'easy': {
+        'snap_chance': 0.25,
+        'cooked_threshold': 10,
+        'max_unknown_for_cooked': 2,
+        'discard_take_max': 3,
+        'replace_unknown_max': 5,
+        'use_other_memory': False,
+    },
+    'medium': {
+        'snap_chance': 0.60,
+        'cooked_threshold': 7,
+        'max_unknown_for_cooked': 1,
+        'discard_take_max': 4,
+        'replace_unknown_max': 4,
+        'use_other_memory': True,
+    },
+    'hard': {
+        'snap_chance': 0.85,
+        'cooked_threshold': 6,
+        'max_unknown_for_cooked': 0,
+        'discard_take_max': 4,
+        'replace_unknown_max': 4,
+        'use_other_memory': True,
+    },
+}
+
+
+def pick_bot_name(room):
+    used = {p.name for p in room.players.all()}
+    for name in BOT_NAMES:
+        if name not in used:
+            return name
+    idx = 1
+    while f'Bot {idx}' in used:
+        idx += 1
+    return f'Bot {idx}'
+
+
+def _get_cfg(player):
+    return DIFFICULTY_CONFIG.get(player.ai_difficulty, DIFFICULTY_CONFIG['medium'])
+
+
+def _own_slot_knowledge(player):
+    """Returns (known_slots: list[(idx, card, score)], unknown_slots: list[idx])."""
+    carrots = player.get_carrots()
+    own_mem = (player.ai_memory or {}).get('own') or {}
+    known = []
+    unknown = []
+    for idx, card in enumerate(carrots):
+        if card is None:
+            continue
+        mem_card = own_mem.get(str(idx))
+        if mem_card is not None:
+            known.append((idx, mem_card, card_score(mem_card)))
+        else:
+            unknown.append(idx)
+    known.sort(key=lambda item: item[2], reverse=True)
+    return known, unknown
+
+
+def maybe_ai_snap(room, rng=None):
+    """Checks if any AI player remembers a carrot matching the open top discard."""
+    if room.state != 'playing' or not room.match_open:
+        return None
+    top = room.get_top_discard()
+    if top is None:
+        return None
+
+    rng = rng or random
+    ai_players = list(room.players.filter(is_ai=True).order_by('position'))
+    rng.shuffle(ai_players)
+
+    for ai in ai_players:
+        cfg = _get_cfg(ai)
+        known, _ = _own_slot_knowledge(ai)
+        matching = [idx for idx, mem_card, _ in known if mem_card['value'] == top['value']]
+        if not matching:
+            continue
+        if rng.random() <= cfg['snap_chance']:
+            res, err = game_logic.try_match_carrot(ai, matching[0])
+            if err is None:
+                return {'player_id': ai.id, 'result': res}
+    return None
+
+
+def _should_take_discard(player, top_discard, cfg):
+    if top_discard is None or player.active_carrot_count() == 0:
+        return False
+
+    top_score = card_score(top_discard)
+    known, unknown = _own_slot_knowledge(player)
+    max_known = known[0][2] if known else None
+
+    if top_score <= 2 and ((max_known is not None and max_known > top_score) or unknown):
+        return True
+    if top_score <= cfg['discard_take_max'] and max_known is not None and max_known >= top_score + 4:
+        return True
+    return False
+
+
+def _choose_replace_slot(player, new_card_score):
+    known, unknown = _own_slot_knowledge(player)
+    if known and known[0][2] > new_card_score:
+        return known[0][0]
+    if unknown:
+        return unknown[0]
+    if known:
+        return known[0][0]
+    return None
+
+
+def _run_action_phase(room, player, cfg):
+    if not player.hand:
+        return
+    card = player.hand[0]
+    s = card_score(card)
+
+    if room.drawn_source == 'discard':
+        slot = _choose_replace_slot(player, s)
+        if slot is not None:
+            game_logic.replace_carrot(player, 0, slot)
+        return
+
+    known, unknown = _own_slot_knowledge(player)
+    max_known_slot, _, max_known_score = known[0] if known else (None, None, None)
+
+    if card['value'] in game_logic.POWER_VALUES and s >= 7:
+        game_logic.discard_from_hand(player, 0)
+        return
+
+    if max_known_slot is not None and max_known_score >= s + 2 and player.active_carrot_count() > 0:
+        game_logic.replace_carrot(player, 0, max_known_slot)
+        return
+
+    if unknown and s <= cfg['replace_unknown_max']:
+        game_logic.replace_carrot(player, 0, unknown[0])
+        return
+
+    if max_known_slot is not None and max_known_score > s and s <= 5:
+        game_logic.replace_carrot(player, 0, max_known_slot)
+        return
+
+    game_logic.discard_from_hand(player, 0)
+
+
+def _run_power_phase(room, player, cfg):
+    power = room.pending_power
+    if power == '7':
+        known, unknown = _own_slot_knowledge(player)
+        if unknown:
+            game_logic.use_power_seven(player, unknown[0])
+        elif known:
+            game_logic.use_power_seven(player, known[-1][0])
+        else:
+            game_logic.skip_power(player)
+        return
+
+    opponents = [
+        p for p in room.players.all().order_by('position')
+        if p.id != player.id and p.active_carrot_count() > 0
+    ]
+
+    if power == '8':
+        if not opponents:
+            game_logic.skip_power(player)
+            return
+        opponents.sort(key=lambda p: (not p.has_claimed_cooked, p.active_carrot_count()))
+        target = opponents[0]
+        others_mem = ((player.ai_memory or {}).get('others') or {}).get(str(target.id)) or {}
+        occupied = [i for i, c in enumerate(target.get_carrots()) if c is not None]
+        unknown_opp = [i for i in occupied if str(i) not in others_mem]
+        slot = unknown_opp[0] if unknown_opp else occupied[0]
+        game_logic.use_power_eight(player, target.id, slot)
+        return
+
+    if power == '9':
+        if not opponents:
+            game_logic.skip_power(player)
+            return
+
+        known_own, unknown_own = _own_slot_knowledge(player)
+        if not known_own and not unknown_own:
+            game_logic.skip_power(player)
+            return
+
+        others_mem = (player.ai_memory or {}).get('others') or {}
+
+        if cfg['use_other_memory']:
+            best_opp = None
+            for opp in opponents:
+                opp_map = others_mem.get(str(opp.id)) or {}
+                for slot_str, card in opp_map.items():
+                    slot_i = int(slot_str)
+                    if opp.get_carrot(slot_i) is None:
+                        continue
+                    sc = card_score(card)
+                    if best_opp is None or sc < best_opp[2]:
+                        best_opp = (opp, slot_i, sc)
+
+            if best_opp is not None and best_opp[2] <= 3:
+                opp, opp_slot, opp_score = best_opp
+                if known_own and known_own[0][2] > opp_score:
+                    game_logic.use_power_nine(player, player.id, known_own[0][0], opp.id, opp_slot)
+                    return
+                if player.ai_difficulty == 'hard' and unknown_own and opp_score <= 2:
+                    game_logic.use_power_nine(player, player.id, unknown_own[0], opp.id, opp_slot)
+                    return
+
+        if known_own and known_own[0][2] >= 8:
+            own_slot, _, own_score = known_own[0]
+            for opp in opponents:
+                opp_map = others_mem.get(str(opp.id)) or {}
+                for i, c in enumerate(opp.get_carrots()):
+                    if c is None:
+                        continue
+                    known_c = opp_map.get(str(i))
+                    if known_c is None or card_score(known_c) < own_score - 2:
+                        game_logic.use_power_nine(player, player.id, own_slot, opp.id, i)
+                        return
+
+        game_logic.skip_power(player)
+        return
+
+    game_logic.skip_power(player)
+
+
+def _run_end_turn_phase(room, player, cfg):
+    if room.players.filter(has_claimed_cooked=True).exists():
+        game_logic.end_turn(player)
+        return
+
+    known, unknown = _own_slot_knowledge(player)
+    known_sum = sum(sc for _, _, sc in known)
+    estimated_total = known_sum + (len(unknown) * 6.2)
+    active_count = player.active_carrot_count()
+
+    should_cook = (
+        active_count == 0
+        or (len(unknown) <= cfg['max_unknown_for_cooked'] and estimated_total <= cfg['cooked_threshold'])
+        or (estimated_total <= 4 and len(unknown) <= 1)
+    )
+    if should_cook:
+        game_logic.claim_cooked(player)
+    else:
+        game_logic.end_turn(player)
+
+
+def execute_ai_turn(room, expected_player_id=None, rng=None):
+    """Executes one complete AI player turn (and any eligible AI snap).
+    Safe to call under Room row lock inside transaction.atomic()."""
+    if room.state != 'playing':
+        return {'acted': False, 'reason': 'not_playing'}
+
+    players = list(room.players.all().order_by('position'))
+    if not players:
+        return {'acted': False, 'reason': 'no_players'}
+
+    current_player = players[room.current_turn_index % len(players)]
+    if expected_player_id is not None and current_player.id != expected_player_id:
+        return {'acted': False, 'reason': 'turn_changed'}
+    if not current_player.is_ai:
+        return {'acted': False, 'reason': 'not_ai_turn'}
+
+    rng = rng or random
+    cfg = _get_cfg(current_player)
+
+    if room.turn_phase == 'draw' and room.match_open:
+        maybe_ai_snap(room, rng=rng)
+        room.refresh_from_db()
+        current_player.refresh_from_db()
+
+    if room.state == 'playing' and room.turn_phase == 'draw':
+        if _should_take_discard(current_player, room.get_top_discard(), cfg):
+            game_logic.draw_from_discard(current_player)
+        else:
+            card, err = game_logic.draw_from_deck(current_player)
+            if err and room.get_top_discard() and current_player.active_carrot_count() > 0:
+                game_logic.draw_from_discard(current_player)
+        room.refresh_from_db()
+        current_player.refresh_from_db()
+
+    if room.state == 'playing' and room.turn_phase == 'action':
+        _run_action_phase(room, current_player, cfg)
+        room.refresh_from_db()
+        current_player.refresh_from_db()
+
+    if room.state == 'playing' and room.turn_phase == 'power':
+        _run_power_phase(room, current_player, cfg)
+        room.refresh_from_db()
+        current_player.refresh_from_db()
+
+    if room.state == 'playing' and room.turn_phase == 'end_turn':
+        _run_end_turn_phase(room, current_player, cfg)
+        room.refresh_from_db()
+
+    return {
+        'acted': True,
+        'player_id': current_player.id,
+        'player_name': current_player.name,
+        'state': room.state,
+    }
