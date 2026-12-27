@@ -1605,3 +1605,209 @@ kbd {
         grid-template-columns: 1fr;
     }
 }
+
+/* Streamlined Invite, QR, Emotes, Coach, Stats, Seat Colors, Confetti */
+.invite-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: rgba(245, 185, 66, 0.16);
+    border: 1px solid rgba(245, 185, 66, 0.5);
+    color: #ffe082;
+    font-weight: 700;
+    font-size: 0.92rem;
+}
+
+.qr-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    margin-top: 14px;
+}
+
+.room-qr-img {
+    width: 118px;
+    height: 118px;
+    border-radius: 10px;
+    border: 2px solid rgba(245, 185, 66, 0.5);
+    background: #fffdf9;
+    padding: 4px;
+    display: none;
+}
+
+.room-qr-img.loaded {
+    display: block;
+}
+
+.qr-caption {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+.seat-dot {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.seat-color-0 { background: #4caf50 !important; }
+.seat-color-1 { background: #42a5f5 !important; }
+.seat-color-2 { background: #ab47bc !important; }
+.seat-color-3 { background: #ffa726 !important; }
+.seat-color-4 { background: #ef5350 !important; }
+.seat-color-5 { background: #26c6da !important; }
+.seat-color-6 { background: #ec407a !important; }
+.seat-color-7 { background: #9ccc65 !important; }
+
+.recent-discards {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}
+
+.recent-discard-chip {
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--card-bg);
+    font-weight: 800;
+    font-size: 0.78rem;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+
+.recent-discard-chip.hearts,
+.recent-discard-chip.diamonds { color: var(--card-red); }
+.recent-discard-chip.clubs,
+.recent-discard-chip.spades { color: var(--card-black); }
+body.four-color-deck .recent-discard-chip.diamonds { color: #1565c0; }
+body.four-color-deck .recent-discard-chip.clubs { color: #2e7d32; }
+
+.emote-bar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-top: 2px;
+}
+
+.emote-btn {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 1rem;
+    cursor: pointer;
+    transition: transform 0.15s, background 0.15s;
+}
+
+.emote-btn:hover {
+    transform: translateY(-2px) scale(1.08);
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.opponent,
+.my-area {
+    position: relative;
+}
+
+.reaction-bubble {
+    position: fixed;
+    z-index: 360;
+    pointer-events: none;
+    background: rgba(16, 42, 29, 0.94);
+    border: 1px solid var(--accent-gold);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: #fff;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+    animation: reactionFloat 2.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes reactionFloat {
+    0% { opacity: 0; transform: translate(-50%, 8px) scale(0.75); }
+    18% { opacity: 1; transform: translate(-50%, -6px) scale(1.06); }
+    75% { opacity: 1; transform: translate(-50%, -18px) scale(1); }
+    100% { opacity: 0; transform: translate(-50%, -32px) scale(0.95); }
+}
+
+.coach-hint {
+    margin-bottom: 12px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: rgba(79, 195, 247, 0.14);
+    border: 1px solid rgba(79, 195, 247, 0.4);
+    color: #e1f5fe;
+    font-size: 0.86rem;
+    font-weight: 600;
+    text-align: center;
+}
+
+.stats-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+}
+
+.stat-card {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    padding: 12px;
+    text-align: center;
+}
+
+.stat-value {
+    font-size: 1.5rem;
+    font-weight: 800;
+    color: var(--accent-gold);
+}
+
+.stat-label {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+
+.confetti-layer {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 380;
+}
+
+.confetti-piece {
+    position: absolute;
+    top: -12px;
+    width: 9px;
+    height: 14px;
+    border-radius: 2px;
+    opacity: 0.92;
+    animation: confettiFall var(--fall-dur, 2.2s) linear forwards;
+}
+
+@keyframes confettiFall {
+    0% { transform: translate3d(0, -10px, 0) rotate(0deg); opacity: 1; }
+    100% { transform: translate3d(var(--drift-x, 20px), 105vh, 0) rotate(540deg); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .reaction-bubble,
+    .confetti-piece {
+        animation: none !important;
+        display: none !important;
+    }
+}

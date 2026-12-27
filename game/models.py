@@ -83,6 +83,7 @@ class Room(models.Model):
     match_open = models.BooleanField(default=False)
     round_number = models.IntegerField(default=1)
     action_log = models.JSONField(default=list)
+    reactions = models.JSONField(default=list)
     state_version = models.PositiveIntegerField(default=1)
     starting_carrots = models.IntegerField(default=4)
     target_score = models.IntegerField(default=0)

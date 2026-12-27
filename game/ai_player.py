@@ -14,6 +14,7 @@ DIFFICULTY_CONFIG = {
         'discard_take_max': 3,
         'replace_unknown_max': 5,
         'use_other_memory': False,
+        'forget_chance': 0.25,
     },
     'medium': {
         'snap_chance': 0.60,
@@ -22,6 +23,7 @@ DIFFICULTY_CONFIG = {
         'discard_take_max': 4,
         'replace_unknown_max': 4,
         'use_other_memory': True,
+        'forget_chance': 0.08,
     },
     'hard': {
         'snap_chance': 0.85,
@@ -30,8 +32,25 @@ DIFFICULTY_CONFIG = {
         'discard_take_max': 4,
         'replace_unknown_max': 4,
         'use_other_memory': True,
+        'forget_chance': 0.0,
     },
 }
+
+
+def _maybe_forget_memory(player, cfg, rng=None):
+    forget_chance = cfg.get('forget_chance', 0.0)
+    if forget_chance <= 0:
+        return False
+    rng = rng or random
+    mem = game_logic._copy_ai_memory(player)
+    own_keys = list(mem['own'].keys())
+    if len(own_keys) <= 1 or rng.random() >= forget_chance:
+        return False
+    dropped = rng.choice(own_keys)
+    del mem['own'][dropped]
+    player.ai_memory = mem
+    player.save(update_fields=['ai_memory'])
+    return True
 
 
 def pick_bot_name(room):
@@ -210,6 +229,30 @@ def _run_power_phase(room, player, cfg):
 
         others_mem = (player.ai_memory or {}).get('others') or {}
 
+        if player.ai_difficulty == 'hard':
+            cooked_opp = next((opp for opp in opponents if opp.has_claimed_cooked), None)
+            if cooked_opp and known_own:
+                own_slot, _, own_score = known_own[0]
+                cooked_mem = others_mem.get(str(cooked_opp.id)) or {}
+                low_cooked = []
+                for slot_str, card in cooked_mem.items():
+                    slot_i = int(slot_str)
+                    if cooked_opp.get_carrot(slot_i) is not None and card_score(card) <= 4:
+                        low_cooked.append((slot_i, card_score(card)))
+                if low_cooked:
+                    low_cooked.sort(key=lambda item: item[1])
+                    if own_score > low_cooked[0][1]:
+                        game_logic.use_power_nine(player, player.id, own_slot, cooked_opp.id, low_cooked[0][0])
+                        return
+                if own_score >= 8:
+                    first_occ = next(
+                        (i for i, c in enumerate(cooked_opp.get_carrots()) if c is not None),
+                        None,
+                    )
+                    if first_occ is not None:
+                        game_logic.use_power_nine(player, player.id, own_slot, cooked_opp.id, first_occ)
+                        return
+
         if cfg['use_other_memory']:
             best_opp = None
             for opp in opponents:
@@ -270,6 +313,23 @@ def _run_end_turn_phase(room, player, cfg):
         game_logic.end_turn(player)
 
 
+def execute_reactive_ai_snap(room, rng=None):
+    """Allows an AI player to snap once reactively on a human discard."""
+    if room.state != 'playing' or not room.match_open:
+        return {'acted': False, 'reason': 'no_snap'}
+    snaps = maybe_ai_snap(room, rng=rng, max_snaps=1)
+    if snaps:
+        room.refresh_from_db()
+        return {
+            'acted': True,
+            'step': 'reactive_snap',
+            'snapped_player_id': snaps[0]['player_id'],
+            'state': room.state,
+            'turn_phase': room.turn_phase,
+        }
+    return {'acted': False, 'reason': 'no_snap'}
+
+
 def execute_ai_step(room, expected_player_id=None, expected_phase=None, rng=None):
     """Executes one single phase of an AI player's turn (or one AI snap if match_open).
     Safe to call under Room row lock inside transaction.atomic()."""
@@ -306,6 +366,7 @@ def execute_ai_step(room, expected_player_id=None, expected_phase=None, rng=None
                     'state': room.state,
                     'turn_phase': room.turn_phase,
                 }
+        _maybe_forget_memory(current_player, cfg, rng=rng)
         if _should_take_discard(current_player, room.get_top_discard(), cfg):
             game_logic.draw_from_discard(current_player)
         else:
@@ -357,6 +418,7 @@ def execute_ai_turn(room, expected_player_id=None, rng=None):
         current_player.refresh_from_db()
 
     if room.state == 'playing' and room.turn_phase == 'draw':
+        _maybe_forget_memory(current_player, cfg, rng=rng)
         if _should_take_discard(current_player, room.get_top_discard(), cfg):
             game_logic.draw_from_discard(current_player)
         else:

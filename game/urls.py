@@ -26,5 +26,7 @@ urlpatterns = [
     path('skip-power/', views.skip_power_view, name='skip_power'),
     path('use-power/', views.use_power, name='use_power'),
     path('try-match/', views.try_match, name='try_match'),
+    path('react/', views.react_view, name='react'),
+    path('room-qr/<str:room_code>.svg', views.room_qr_svg, name='room_qr_svg'),
     path('scores/<str:room_code>/', views.scores, name='scores'),
 ]

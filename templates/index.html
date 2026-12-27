@@ -23,6 +23,7 @@
 </head>
 <body>
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
+    <div id="confetti-layer" class="confetti-layer" aria-hidden="true"></div>
 
     <div id="app">
         <header class="top-bar">
@@ -33,7 +34,9 @@
             <div class="top-bar-actions">
                 <button type="button" id="sound-toggle-btn" onclick="toggleSound()" class="btn ghost small" title="Toggle sound effects">🔊 Sound</button>
                 <button type="button" id="deck-color-btn" onclick="toggleFourColorDeck()" class="btn ghost small" title="Toggle 4-color deck">2-Color</button>
+                <button type="button" id="coach-toggle-btn" onclick="toggleCoachMode()" class="btn ghost small" title="Toggle Coach Hints">💡 Coach</button>
                 <button type="button" id="bot-speed-btn" onclick="cycleBotSpeed()" class="btn ghost small" style="display: none;" title="Cycle AI speed">AI: Normal</button>
+                <button type="button" id="stats-btn" onclick="openStatsModal()" class="btn ghost small" title="View career stats">📊 Stats</button>
                 <button type="button" onclick="openRulesModal()" class="btn ghost small">? Rules</button>
                 <button type="button" id="leave-room-btn" onclick="leaveRoom()" class="btn ghost small" style="display: none;">Leave</button>
             </div>
@@ -47,10 +50,15 @@
             </div>
 
             <div class="lobby-form card-panel">
+                <div id="invite-banner" class="invite-banner" style="display: none;">
+                    <span id="invite-banner-text">🥕 You're invited!</span>
+                    <button type="button" onclick="exitInviteMode()" class="btn ghost small">Switch to full lobby</button>
+                </div>
+
                 <label class="field-label" for="player-name">Player Name</label>
                 <input type="text" id="player-name" placeholder="Enter your name" maxlength="20" autocomplete="off">
 
-                <div class="mode-tabs" role="tablist">
+                <div class="mode-tabs" id="lobby-mode-tabs" role="tablist">
                     <button type="button" id="tab-solo" class="mode-tab active" onclick="switchLobbyTab('solo')">Solo vs AI</button>
                     <button type="button" id="tab-multi" class="mode-tab" onclick="switchLobbyTab('multi')">Play with Friends</button>
                 </div>
@@ -92,11 +100,11 @@
 
                 <div id="panel-multi" class="mode-panel">
                     <div class="button-group">
-                        <button type="button" onclick="createRoom()" class="btn primary">Create New Room</button>
-                        <div class="divider"><span>or join an existing table</span></div>
+                        <button type="button" id="create-room-btn" onclick="createRoom()" class="btn primary">Create New Room</button>
+                        <div class="divider" id="multi-divider"><span>or join an existing table</span></div>
                         <div class="join-row">
                             <input type="text" id="room-code-input" placeholder="ROOM CODE" maxlength="6" autocomplete="off" style="text-transform: uppercase;">
-                            <button type="button" onclick="joinRoom()" class="btn secondary">Join</button>
+                            <button type="button" id="join-room-btn" onclick="joinRoom()" class="btn secondary">Join</button>
                         </div>
                     </div>
                 </div>
@@ -124,6 +132,10 @@
                     <div class="copy-actions">
                         <button type="button" onclick="copyRoomCode()" class="btn ghost small">Copy Code</button>
                         <button type="button" onclick="copyInviteLink()" class="btn ghost small">Copy Invite Link</button>
+                    </div>
+                    <div class="qr-box">
+                        <img id="room-qr-img" class="room-qr-img" alt="Scan QR code to join room">
+                        <span class="qr-caption">Scan to join on mobile</span>
                     </div>
                 </div>
 
@@ -216,7 +228,16 @@
                             </div>
                         </div>
 
+                        <div id="recent-discards" class="recent-discards" style="display: none;"></div>
                         <div id="action-buttons" class="action-buttons"></div>
+                        <div id="emote-bar" class="emote-bar" aria-label="Quick reactions">
+                            <button type="button" class="emote-btn" onclick="sendReaction('🥕')" title="React 🥕">🥕</button>
+                            <button type="button" class="emote-btn" onclick="sendReaction('🔥')" title="React 🔥">🔥</button>
+                            <button type="button" class="emote-btn" onclick="sendReaction('😱')" title="React 😱">😱</button>
+                            <button type="button" class="emote-btn" onclick="sendReaction('👀')" title="React 👀">👀</button>
+                            <button type="button" class="emote-btn" onclick="sendReaction('👏')" title="React 👏">👏</button>
+                            <button type="button" class="emote-btn" onclick="sendReaction('💀')" title="React 💀">💀</button>
+                        </div>
                     </div>
 
                     <div class="activity-panel card-panel collapsed-mobile" id="activity-panel">
@@ -235,6 +256,7 @@
                         <button type="button" id="ack-peek-btn" onclick="acknowledgePeek()" class="btn ghost small" style="display: none;">Hide Bottom 2</button>
                     </div>
 
+                    <div id="coach-hint" class="coach-hint" style="display: none;"></div>
                     <div id="drawn-tray" class="drawn-tray" style="display: none;"></div>
                     <div id="my-carrots" class="carrots-grid"></div>
                 </div>
@@ -293,6 +315,18 @@
             </div>
             <div class="modal-actions">
                 <button type="button" onclick="closeRulesModal()" class="btn primary">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Stats Modal -->
+    <div id="stats-modal" class="modal" style="display: none;" onclick="if (event.target === this) closeStatsModal()">
+        <div class="modal-content">
+            <h3>📊 Career Stats</h3>
+            <div id="stats-grid" class="stats-grid"></div>
+            <div class="modal-actions">
+                <button type="button" onclick="resetCareerStats()" class="btn secondary small">Reset Stats</button>
+                <button type="button" onclick="closeStatsModal()" class="btn primary">Close</button>
             </div>
         </div>
     </div>

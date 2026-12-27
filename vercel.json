@@ -1,4 +1,10 @@
 {
     "framework": "django",
-    "buildCommand": "python manage.py migrate --noinput && python manage.py collectstatic --noinput"
+    "buildCommand": "python manage.py migrate --noinput && python manage.py collectstatic --noinput",
+    "crons": [
+        {
+            "path": "/api/cron/cleanup-rooms/",
+            "schedule": "0 4 * * *"
+        }
+    ]
 }

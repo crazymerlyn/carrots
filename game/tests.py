@@ -1492,15 +1492,16 @@ class TestImprovementsAndLifecycle(TestCase):
         self.assertFalse(Room.objects.filter(pk=old_room.pk).exists())
         self.assertTrue(Room.objects.filter(pk=fresh_room.pk).exists())
 
-        # Cron endpoint requires valid CRON_SECRET bearer token
+        # Cron endpoint requires valid CRON_SECRET bearer token (GET and POST supported)
         Room.objects.filter(pk=fresh_room.pk).update(updated_at=timezone.now() - timedelta(hours=72))
         self.assertEqual(self.client.post('/api/cron/cleanup-rooms/').status_code, 403)
+        self.assertEqual(self.client.get('/api/cron/cleanup-rooms/').status_code, 403)
         with patch.dict(os.environ, {'CRON_SECRET': 'secret-123'}):
             self.assertEqual(
-                self.client.post('/api/cron/cleanup-rooms/', HTTP_AUTHORIZATION='Bearer wrong').status_code,
+                self.client.get('/api/cron/cleanup-rooms/', HTTP_AUTHORIZATION='Bearer wrong').status_code,
                 403,
             )
-            ok = self.client.post('/api/cron/cleanup-rooms/', HTTP_AUTHORIZATION='Bearer secret-123')
+            ok = self.client.get('/api/cron/cleanup-rooms/', HTTP_AUTHORIZATION='Bearer secret-123')
             self.assertEqual(ok.status_code, 200)
             self.assertEqual(ok.json()['deleted_rooms'], 1)
 
@@ -1527,3 +1528,137 @@ class TestImprovementsAndLifecycle(TestCase):
         fav = self.client.get('/favicon.ico')
         self.assertEqual(fav.status_code, 302)
         self.assertIn('favicon.svg', fav['Location'])
+
+    def test_reactions_qr_recent_discards_and_deck_exhaustion(self):
+        solo = self.client.post(
+            '/api/create-solo-game/',
+            data=json.dumps({'name': 'Alice', 'num_bots': 1}),
+            content_type='application/json',
+        ).json()
+        code = solo['room_code']
+        headers = {'HTTP_X_PLAYER_TOKEN': solo['player_token']}
+
+        # QR endpoint: 200 SVG, 404 unknown, 400 malformed
+        qr_ok = self.client.get(f'/api/room-qr/{code}.svg')
+        self.assertEqual(qr_ok.status_code, 200)
+        self.assertEqual(qr_ok['Content-Type'], 'image/svg+xml')
+        self.assertIn('<svg', qr_ok.content.decode())
+        self.assertEqual(self.client.get('/api/room-qr/ZZZZ99.svg').status_code, 404)
+        self.assertEqual(self.client.get('/api/room-qr/BAD-CODE.svg').status_code, 400)
+
+        # Reactions allowlist, 8-item cap, rate limit, & state payload
+        r_bad = self.client.post(
+            '/api/react/',
+            data=json.dumps({'player_id': solo['player_id'], 'emoji': 'nope'}),
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(r_bad.status_code, 400)
+
+        for idx in range(10):
+            emoji = game_logic.ALLOWED_REACTIONS[idx % len(game_logic.ALLOWED_REACTIONS)]
+            r_ok = self.client.post(
+                '/api/react/',
+                data=json.dumps({'player_id': solo['player_id'], 'emoji': emoji}),
+                content_type='application/json',
+                **headers,
+            )
+            self.assertEqual(r_ok.status_code, 200)
+
+        with override_settings(RATELIMIT_ENABLED=True):
+            cache.clear()
+            for _ in range(6):
+                self.assertEqual(
+                    self.client.post('/api/react/', data=json.dumps({'player_id': solo['player_id'], 'emoji': '🥕'}), content_type='application/json', **headers).status_code,
+                    200,
+                )
+            self.assertEqual(
+                self.client.post('/api/react/', data=json.dumps({'player_id': solo['player_id'], 'emoji': '🥕'}), content_type='application/json', **headers).status_code,
+                429,
+            )
+            cache.clear()
+
+        room = Room.objects.get(code=code)
+        room.discard_pile = [make_card(v, 'hearts') for v in ('2', '3', '4', '5', '6', '7')]
+        room.save()
+
+        st = self.client.get(f"/api/game-state/{code}/?player_id={solo['player_id']}", **headers).json()
+        self.assertEqual(len(st['reactions']), 8)
+        self.assertEqual(len(st['recent_discards']), 5)
+        self.assertEqual([c['value'] for c in st['recent_discards']], ['3', '4', '5', '6', '7'])
+
+        # Deck exhaustion finishes round cleanly without error
+        room.deck = []
+        room.discard_pile = [make_card('Q', 'clubs')]
+        room.current_turn_index = 0
+        room.turn_phase = 'draw'
+        room.save()
+
+        r_exh = self.client.post(
+            '/api/draw-card/',
+            data=json.dumps({'player_id': solo['player_id'], 'source': 'deck'}),
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(r_exh.status_code, 200)
+        self.assertTrue(r_exh.json().get('deck_exhausted'))
+        room.refresh_from_db()
+        self.assertEqual(room.state, 'finished')
+
+    def test_memory_decay_hard_sabotage_and_reactive_ai_snap(self):
+        room = Room.objects.create()
+        human = Player.objects.create(room=room, name='Alice', position=0, is_host=True)
+        easy_bot = Player.objects.create(room=room, name='EasyBot', position=1, is_ai=True, ai_difficulty='easy')
+        hard_bot = Player.objects.create(room=room, name='HardBot', position=2, is_ai=True, ai_difficulty='hard')
+        game_logic.start_game(room)
+
+        # Easy bot forgets one slot when random() < forget_chance
+        easy_bot.ai_memory = {'own': {'0': make_card('2'), '1': make_card('3'), '2': make_card('4')}, 'others': {}}
+        easy_bot.save()
+        with patch.object(random.Random, 'random', return_value=0.0):
+            forgot = ai_player._maybe_forget_memory(easy_bot, ai_player._get_cfg(easy_bot), rng=random.Random(1))
+        self.assertTrue(forgot)
+        self.assertEqual(len(easy_bot.ai_memory['own']), 2)
+
+        # Hard bot NEVER forgets memory
+        hard_bot.ai_memory = {'own': {'0': make_card('K', 'clubs'), '2': make_card('4')}, 'others': {str(human.id): {'1': make_card('K', 'hearts')}}}
+        hard_bot.save()
+        self.assertFalse(ai_player._maybe_forget_memory(hard_bot, ai_player._get_cfg(hard_bot), rng=random.Random(1)))
+
+        # Hard bot Power 9 prioritizes sabotaging player who claimed Cooked
+        human.carrots = [make_card('9', 'hearts'), make_card('K', 'hearts'), make_card('5', 'clubs'), make_card('6', 'spades')]
+        human.has_claimed_cooked = True
+        human.save()
+        hard_bot.carrots = [make_card('K', 'clubs'), make_card('5', 'diamonds'), make_card('4', 'hearts'), make_card('3', 'spades')]
+        hard_bot.save()
+        room.current_turn_index = 2
+        room.turn_phase = 'power'
+        room.pending_power = '9'
+        room.save()
+
+        res = ai_player.execute_ai_step(room, expected_player_id=hard_bot.id, expected_phase='power', rng=random.Random(1))
+        self.assertTrue(res['acted'])
+        hard_bot.refresh_from_db()
+        human.refresh_from_db()
+        self.assertEqual(hard_bot.get_carrot(0), make_card('K', 'hearts'))
+        self.assertEqual(human.get_carrot(1), make_card('K', 'clubs'))
+
+        # Reactive snap via /api/ai-step/ mode='reactive_snap' during human's phase
+        room.state = 'playing'
+        room.current_turn_index = 0
+        room.turn_phase = 'end_turn'
+        room.match_open = True
+        room.discard_pile = [make_card('4', 'clubs')]
+        room.save()
+
+        r_react = self.client.post(
+            '/api/ai-step/',
+            data=json.dumps({'player_id': human.id, 'mode': 'reactive_snap'}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=human.token,
+        )
+        self.assertEqual(r_react.status_code, 200)
+        self.assertTrue(r_react.json()['acted'])
+        self.assertEqual(r_react.json()['step'], 'reactive_snap')
+        hard_bot.refresh_from_db()
+        self.assertIsNone(hard_bot.get_carrot(2))

@@ -15,8 +15,14 @@ let snapMode = false;
 let swapSelections = [];
 let localTempPeek = null;
 let lastSeenLogId = 0;
+let lastSeenMemoryLogId = 0;
 let lastSoundLogId = 0;
 let lastAnimatedLogId = 0;
+let lastReactionId = 0;
+let reactiveAiTimer = null;
+let reactiveScheduledKey = null;
+let playerSeenSlots = {};
+let recordedRoundKey = null;
 let lastBoardRenderKey = '';
 let lastTurnPlayerId = null;
 let activeLobbyTab = 'solo';
@@ -28,6 +34,7 @@ let mobileFeedExpanded = false;
 
 const API_BASE = '/api';
 const STORAGE_PREFIX = 'carrots_';
+const STATS_STORAGE_KEY = STORAGE_PREFIX + 'stats_v1';
 const BOT_SPEEDS = {
     chill: { normal: 1250, match: 2200, label: 'Chill', next: 'normal' },
     normal: { normal: 750, match: 1500, label: 'Normal', next: 'fast' },
@@ -36,9 +43,83 @@ const BOT_SPEEDS = {
 
 let soundMuted = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_PREFIX + 'soundMuted') === 'true');
 let fourColorDeck = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_PREFIX + 'fourColorDeck') === 'true');
+let coachEnabled = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_PREFIX + 'coachEnabled') === 'true');
 let botSpeed = (typeof localStorage !== 'undefined' && BOT_SPEEDS[localStorage.getItem(STORAGE_PREFIX + 'botSpeed')])
     ? localStorage.getItem(STORAGE_PREFIX + 'botSpeed')
     : 'normal';
+
+function defaultCareerStats() {
+    return {
+        roundsPlayed: 0,
+        roundsWon: 0,
+        bestScore: null,
+        snapHits: 0,
+        snapMisses: 0,
+        redKings: 0,
+        cookedCalls: 0,
+    };
+}
+
+function loadCareerStats() {
+    if (typeof localStorage === 'undefined') return defaultCareerStats();
+    try {
+        const raw = localStorage.getItem(STATS_STORAGE_KEY);
+        if (!raw) return defaultCareerStats();
+        return { ...defaultCareerStats(), ...JSON.parse(raw) };
+    } catch {
+        return defaultCareerStats();
+    }
+}
+
+function saveCareerStats(stats) {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(stats));
+}
+
+function renderStatsModal() {
+    const grid = document.getElementById('stats-grid');
+    if (!grid) return;
+    const s = loadCareerStats();
+    const winRate = s.roundsPlayed > 0 ? `${Math.round((s.roundsWon / s.roundsPlayed) * 100)}%` : '—';
+    const snapTotal = s.snapHits + s.snapMisses;
+    const snapAcc = snapTotal > 0 ? `${Math.round((s.snapHits / snapTotal) * 100)}% (${s.snapHits}/${snapTotal})` : '—';
+    const best = s.bestScore !== null ? `${s.bestScore} pts` : '—';
+    grid.innerHTML = `
+        <div class="stat-card"><div class="stat-value">${s.roundsPlayed}</div><div class="stat-label">Rounds Played</div></div>
+        <div class="stat-card"><div class="stat-value">${s.roundsWon} <small style="font-size:0.85rem;">(${winRate})</small></div><div class="stat-label">Rounds Won</div></div>
+        <div class="stat-card"><div class="stat-value">${best}</div><div class="stat-label">Best Round Score</div></div>
+        <div class="stat-card"><div class="stat-value">${snapAcc}</div><div class="stat-label">Snap Accuracy</div></div>
+        <div class="stat-card"><div class="stat-value">${s.redKings}</div><div class="stat-label">Red Kings Landed</div></div>
+        <div class="stat-card"><div class="stat-value">${s.cookedCalls}</div><div class="stat-label">Cooked Calls</div></div>
+    `;
+}
+
+function openStatsModal() {
+    renderStatsModal();
+    const modal = document.getElementById('stats-modal');
+    if (modal) modal.style.display = 'flex';
+}
+
+function closeStatsModal() {
+    const modal = document.getElementById('stats-modal');
+    if (modal) modal.style.display = 'none';
+}
+
+function resetCareerStats() {
+    saveCareerStats(defaultCareerStats());
+    renderStatsModal();
+    showToast('Career stats reset.', 'info');
+}
+
+function cardPointValue(card) {
+    if (!card) return 0;
+    if (card.value === 'K') {
+        return (card.suit === 'hearts' || card.suit === 'diamonds') ? -1 : 10;
+    }
+    if (card.value === 'J' || card.value === 'Q') return 10;
+    if (card.value === 'A') return 1;
+    return parseInt(card.value, 10) || 0;
+}
 
 const SoundFX = {
     ctx: null,
@@ -127,6 +208,12 @@ function syncPreferenceButtons() {
         deckBtn.classList.toggle('toggle-on', fourColorDeck);
     }
 
+    const coachBtn = document.getElementById('coach-toggle-btn');
+    if (coachBtn) {
+        coachBtn.textContent = coachEnabled ? '💡 Coach: On' : '💡 Coach';
+        coachBtn.classList.toggle('toggle-on', coachEnabled);
+    }
+
     const speedBtn = document.getElementById('bot-speed-btn');
     if (speedBtn) {
         const hasAi = Boolean(gameState?.players?.some(p => p.is_ai));
@@ -148,6 +235,17 @@ function toggleFourColorDeck() {
     syncPreferenceButtons();
     lastBoardRenderKey = '';
     if (gameState) updateUI();
+}
+
+function toggleCoachMode() {
+    coachEnabled = !coachEnabled;
+    localStorage.setItem(STORAGE_PREFIX + 'coachEnabled', coachEnabled);
+    syncPreferenceButtons();
+    if (gameState && gameState.state === 'playing') {
+        const myPlayer = gameState.players.find(p => p.id === playerId);
+        const isMyTurn = !myPlayer?.is_spectator && gameState.current_player_id === playerId;
+        updateCoachHint(myPlayer, isMyTurn, gameState.turn_phase);
+    }
 }
 
 function cycleBotSpeed() {
@@ -262,6 +360,14 @@ function stopAiTimer() {
     aiScheduledKey = null;
 }
 
+function stopReactiveAiTimer() {
+    if (reactiveAiTimer) {
+        clearTimeout(reactiveAiTimer);
+        reactiveAiTimer = null;
+    }
+    reactiveScheduledKey = null;
+}
+
 function stopTurnTimer() {
     if (turnTimerInterval) {
         clearInterval(turnTimerInterval);
@@ -304,13 +410,32 @@ function setTempPeek(targetPlayerId, carrotIndex, card, label = 'PEEK', isMiss =
 function maybeScheduleAiStep() {
     if (!gameState || gameState.state !== 'playing' || snapMode) {
         stopAiTimer();
+        stopReactiveAiTimer();
         return;
     }
     const current = gameState.players.find(p => p.id === gameState.current_player_id);
+    const speedCfg = BOT_SPEEDS[botSpeed] || BOT_SPEEDS.normal;
+
     if (!current || !current.is_ai) {
         stopAiTimer();
+        const hasActiveAi = gameState.players.some(p => p.is_ai && !p.is_spectator);
+        if (gameState.match_open && hasActiveAi && !aiStepInFlight) {
+            const rKey = `reactive:${roomCode}:${gameState.discard_count || 0}:${gameState.state_version || 0}`;
+            if (!reactiveAiTimer || reactiveScheduledKey !== rKey) {
+                stopReactiveAiTimer();
+                reactiveScheduledKey = rKey;
+                reactiveAiTimer = setTimeout(() => {
+                    reactiveAiTimer = null;
+                    triggerReactiveAiSnap();
+                }, speedCfg.match + 500);
+            }
+        } else {
+            stopReactiveAiTimer();
+        }
         return;
     }
+
+    stopReactiveAiTimer();
     if (aiStepInFlight) {
         return;
     }
@@ -321,7 +446,6 @@ function maybeScheduleAiStep() {
     if (aiStepTimer && aiScheduledKey !== desiredKey) {
         stopAiTimer();
     }
-    const speedCfg = BOT_SPEEDS[botSpeed] || BOT_SPEEDS.normal;
     const delay = gameState.match_open ? speedCfg.match : speedCfg.normal;
     const expectedId = current.id;
     const expectedPhase = gameState.turn_phase;
@@ -331,6 +455,25 @@ function maybeScheduleAiStep() {
         aiScheduledKey = null;
         triggerAiStep(expectedId, expectedPhase);
     }, delay);
+}
+
+async function triggerReactiveAiSnap() {
+    if (aiStepInFlight || !roomCode || !playerId) return;
+    aiStepInFlight = true;
+    try {
+        const res = await apiCall('/ai-step/', 'POST', {
+            player_id: playerId,
+            mode: 'reactive_snap',
+        });
+        if (res.acted) {
+            await refreshGameState(true);
+        }
+    } catch (error) {
+        console.error('Reactive AI snap error:', error);
+    } finally {
+        aiStepInFlight = false;
+        maybeScheduleAiStep();
+    }
 }
 
 async function triggerAiStep(expectedPlayerId, expectedPhase) {
@@ -410,6 +553,58 @@ function playSoundsForNewLogs(prevTurnId) {
     }
 }
 
+function syncSeenSlotsFromState(state, myPlayer) {
+    const entries = state?.action_log || [];
+    for (const entry of entries) {
+        if (entry.id <= lastSeenMemoryLogId) continue;
+        if ((entry.type === 'power_9' || entry.type === 'match_hit' || entry.type === 'match_miss') && entry.highlights) {
+            for (const h of entry.highlights) {
+                if (h.player_id === playerId) {
+                    delete playerSeenSlots[h.carrot_index];
+                }
+            }
+        }
+        lastSeenMemoryLogId = entry.id;
+    }
+    if (!myPlayer) return;
+    myPlayer.carrots.forEach((c, idx) => {
+        if (c.empty) {
+            delete playerSeenSlots[idx];
+        } else if (c.peeking && c.card) {
+            playerSeenSlots[idx] = c.card;
+        }
+    });
+}
+
+function showNewReactions() {
+    const list = gameState?.reactions || [];
+    const fresh = list.filter(r => r.id > lastReactionId);
+    if (!fresh.length) return;
+    lastReactionId = list[list.length - 1].id;
+
+    for (const r of fresh) {
+        let anchor = null;
+        if (r.player_id === playerId) {
+            anchor = document.getElementById('my-area');
+        } else if (typeof document.querySelector === 'function') {
+            anchor = document.querySelector(`.opponent[data-player-id="${r.player_id}"]`);
+        }
+        if (!anchor && typeof document.querySelector === 'function') {
+            anchor = document.querySelector('.center-area');
+        }
+        const rect = anchor?.getBoundingClientRect?.();
+        if (!rect || !rect.width || typeof document.createElement !== 'function' || !document.body) continue;
+
+        const bubble = document.createElement('div');
+        bubble.className = 'reaction-bubble';
+        bubble.textContent = `${r.emoji} ${r.name}`;
+        bubble.style.left = `${rect.left + rect.width / 2}px`;
+        bubble.style.top = `${Math.max(12, rect.top + 8)}px`;
+        document.body.appendChild(bubble);
+        setTimeout(() => bubble.remove(), 2200);
+    }
+}
+
 async function refreshGameState(force = false) {
     if (!roomCode) return;
     try {
@@ -468,7 +663,12 @@ async function refreshGameState(force = false) {
         if (prevRound && state.round_number !== prevRound) {
             lastAnimatedLogId = 0;
             lastSeenLogId = 0;
+            lastSeenMemoryLogId = 0;
             lastSoundLogId = 0;
+            lastReactionId = 0;
+            playerSeenSlots = {};
+            recordedRoundKey = null;
+            reactiveScheduledKey = null;
             lastBoardRenderKey = '';
             timedOutTurnKey = null;
             clearTempPeek(false);
@@ -478,6 +678,7 @@ async function refreshGameState(force = false) {
         if (myPlayer) {
             isHost = Boolean(myPlayer.is_host);
         }
+        syncSeenSlotsFromState(state, myPlayer);
 
         syncPreferenceButtons();
 
@@ -487,6 +688,7 @@ async function refreshGameState(force = false) {
 
         updateUI();
         playSoundsForNewLogs(prevTurnId);
+        showNewReactions();
         runNewLogAnimations(preRects);
 
         if (state.state === 'finished' && prevState !== 'finished') {
@@ -498,19 +700,60 @@ async function refreshGameState(force = false) {
     }
 }
 
+function enterInviteMode(code) {
+    const cleanCode = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (!cleanCode) return;
+    switchLobbyTab('multi');
+    const codeInput = document.getElementById('room-code-input');
+    if (codeInput) codeInput.value = cleanCode;
+
+    const banner = document.getElementById('invite-banner');
+    const bannerText = document.getElementById('invite-banner-text');
+    const tabs = document.getElementById('lobby-mode-tabs');
+    const createBtn = document.getElementById('create-room-btn');
+    const divider = document.getElementById('multi-divider');
+    const joinBtn = document.getElementById('join-room-btn');
+
+    if (banner) banner.style.display = 'flex';
+    if (bannerText) bannerText.textContent = `🥕 You're invited to Table ${cleanCode}!`;
+    if (tabs) tabs.style.display = 'none';
+    if (createBtn) createBtn.style.display = 'none';
+    if (divider) divider.style.display = 'none';
+    if (joinBtn) joinBtn.textContent = `Join Table ${cleanCode}`;
+
+    const nameInput = document.getElementById('player-name');
+    if (nameInput && typeof nameInput.focus === 'function') {
+        nameInput.focus();
+    }
+}
+
+function exitInviteMode() {
+    const banner = document.getElementById('invite-banner');
+    const tabs = document.getElementById('lobby-mode-tabs');
+    const createBtn = document.getElementById('create-room-btn');
+    const divider = document.getElementById('multi-divider');
+    const joinBtn = document.getElementById('join-room-btn');
+
+    if (banner) banner.style.display = 'none';
+    if (tabs) tabs.style.display = 'grid';
+    if (createBtn) createBtn.style.display = 'inline-flex';
+    if (divider) divider.style.display = 'flex';
+    if (joinBtn) joinBtn.textContent = 'Join';
+    switchLobbyTab('solo');
+}
+
 async function tryReconnect() {
     const params = new URLSearchParams(window.location.search);
     const urlRoom = params.get('room');
-    if (urlRoom) {
-        switchLobbyTab('multi');
-        const codeInput = document.getElementById('room-code-input');
-        if (codeInput) codeInput.value = urlRoom.trim().toUpperCase().slice(0, 6);
+    const cleanUrlRoom = urlRoom ? urlRoom.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) : '';
+    if (cleanUrlRoom) {
+        enterInviteMode(cleanUrlRoom);
     }
 
     const session = loadSession();
     if (!session) return false;
 
-    if (urlRoom && urlRoom.trim().toUpperCase() !== session.roomCode) {
+    if (cleanUrlRoom && cleanUrlRoom !== session.roomCode) {
         return false;
     }
 
@@ -540,7 +783,12 @@ async function tryReconnect() {
         const entries = state.action_log || [];
         lastAnimatedLogId = entries.length ? entries[entries.length - 1].id : 0;
         lastSeenLogId = lastAnimatedLogId;
+        lastSeenMemoryLogId = lastAnimatedLogId;
         lastSoundLogId = lastAnimatedLogId;
+        const reacts = state.reactions || [];
+        lastReactionId = reacts.length ? reacts[reacts.length - 1].id : 0;
+        playerSeenSlots = {};
+        syncSeenSlotsFromState(state, me);
         saveSession();
         syncPreferenceButtons();
 
@@ -568,6 +816,13 @@ function showWaitingScreen() {
     document.getElementById('room-code-display').textContent = roomCode;
     document.getElementById('start-btn').style.display = isHost ? 'inline-flex' : 'none';
     document.getElementById('waiting-msg').style.display = isHost ? 'none' : 'block';
+    const qrImg = document.getElementById('room-qr-img');
+    if (qrImg && roomCode && qrImg.dataset.code !== roomCode) {
+        qrImg.classList.remove('loaded');
+        qrImg.onload = () => qrImg.classList.add('loaded');
+        qrImg.dataset.code = roomCode;
+        qrImg.src = `${API_BASE}/room-qr/${encodeURIComponent(roomCode)}.svg`;
+    }
     showScreen('waiting-screen');
     updateUI();
 }
@@ -614,6 +869,7 @@ async function createSoloGame() {
         showToast('Please enter your name', 'error');
         return;
     }
+    localStorage.setItem(STORAGE_PREFIX + 'playerName', name);
 
     try {
         const result = await apiCall('/create-solo-game/', 'POST', {
@@ -629,8 +885,12 @@ async function createSoloGame() {
         isHost = true;
         currentEtag = null;
         lastSeenLogId = 0;
+        lastSeenMemoryLogId = 0;
         lastSoundLogId = 0;
         lastAnimatedLogId = 0;
+        lastReactionId = 0;
+        playerSeenSlots = {};
+        recordedRoundKey = null;
         lastBoardRenderKey = '';
 
         saveSession();
@@ -725,6 +985,7 @@ async function createRoom() {
         showToast('Please enter your name', 'error');
         return;
     }
+    localStorage.setItem(STORAGE_PREFIX + 'playerName', name);
 
     try {
         const result = await apiCall('/create-room/', 'POST', { name });
@@ -734,8 +995,12 @@ async function createRoom() {
         isHost = true;
         currentEtag = null;
         lastSeenLogId = 0;
+        lastSeenMemoryLogId = 0;
         lastSoundLogId = 0;
         lastAnimatedLogId = 0;
+        lastReactionId = 0;
+        playerSeenSlots = {};
+        recordedRoundKey = null;
         lastBoardRenderKey = '';
 
         saveSession();
@@ -755,6 +1020,7 @@ async function joinRoom() {
         showToast('Enter both your name and a room code', 'error');
         return;
     }
+    localStorage.setItem(STORAGE_PREFIX + 'playerName', name);
 
     try {
         const result = await apiCall('/join-room/', 'POST', { name, room_code: code });
@@ -764,8 +1030,12 @@ async function joinRoom() {
         isHost = false;
         currentEtag = null;
         lastSeenLogId = 0;
+        lastSeenMemoryLogId = 0;
         lastSoundLogId = 0;
         lastAnimatedLogId = 0;
+        lastReactionId = 0;
+        playerSeenSlots = {};
+        recordedRoundKey = null;
         lastBoardRenderKey = '';
 
         saveSession();
@@ -806,8 +1076,12 @@ async function playAgain() {
         swapSelections = [];
         clearTempPeek(false);
         lastSeenLogId = 0;
+        lastSeenMemoryLogId = 0;
         lastSoundLogId = 0;
         lastAnimatedLogId = 0;
+        lastReactionId = 0;
+        playerSeenSlots = {};
+        recordedRoundKey = null;
         lastBoardRenderKey = '';
         await refreshGameState(true);
         showScreen('game-screen');
@@ -900,7 +1174,7 @@ function updateWaitingRoom() {
     playersList.innerHTML = gameState.players.map(p => `
         <div class="player-item">
             <div class="player-item-left">
-                <div class="position">${p.position + 1}</div>
+                <div class="position seat-color-${p.position % 8}">${p.position + 1}</div>
                 <span>${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${p.id === playerId ? ' (you)' : ''}</span>
             </div>
             <div>
@@ -961,6 +1235,7 @@ function computeBoardRenderKey() {
         cooked: gameState.cooked_by_id,
         finalTurn: gameState.is_final_turn,
         discard: gameState.discard_pile,
+        recentDiscards: gameState.recent_discards,
         deck: gameState.deck_count,
         players: gameState.players,
         snapMode,
@@ -1131,11 +1406,137 @@ function updateGameBoard() {
             updateMyCarrots(myPlayer, isMyTurn, phase, highlights);
             updateDrawnTray(myPlayer, isMyTurn, phase);
         }
+        updateCoachHint(myPlayer, isMyTurn, phase);
+        updateRecentDiscards();
         updateActionButtons(myPlayer, isMyTurn, phase, isSpectator);
         updateActionLog();
     }
 
     maybeScheduleAiStep();
+}
+
+function updateRecentDiscards() {
+    const strip = document.getElementById('recent-discards');
+    if (!strip) return;
+    const recent = (gameState?.recent_discards || []).slice(0, -1);
+    if (!recent.length) {
+        strip.style.display = 'none';
+        strip.innerHTML = '';
+        return;
+    }
+    strip.style.display = 'flex';
+    strip.innerHTML = `<span>Earlier:</span>${recent.map(c =>
+        `<span class="recent-discard-chip ${escapeHtml(c.suit)}">${escapeHtml(c.value)}${getSuitSymbol(c.suit)}</span>`
+    ).join('')}`;
+}
+
+function updateCoachHint(myPlayer, isMyTurn, phase) {
+    const box = document.getElementById('coach-hint');
+    if (!box) return;
+    if (!coachEnabled || !gameState || gameState.state !== 'playing' || !myPlayer || myPlayer.is_spectator) {
+        box.style.display = 'none';
+        box.textContent = '';
+        return;
+    }
+
+    const activeIndices = [];
+    myPlayer.carrots.forEach((c, idx) => {
+        if (!c.empty) activeIndices.push(idx);
+    });
+    const knownEntries = activeIndices
+        .filter(idx => Boolean(playerSeenSlots[idx]))
+        .map(idx => ({ idx, card: playerSeenSlots[idx], pts: cardPointValue(playerSeenSlots[idx]) }));
+    const unknownIndices = activeIndices.filter(idx => !playerSeenSlots[idx]);
+
+    let hint = '💡 Coach: Watch every discard so you can snap matching ranks!';
+    const top = gameState.discard_pile;
+
+    if (gameState.match_open && top) {
+        const matchSlot = knownEntries.find(k => k.card.value === top.value);
+        if (matchSlot) {
+            hint = `💡 Coach: You saw a ${top.value} in slot #${matchSlot.idx + 1} — press S to Snap Match!`;
+            box.style.display = 'block';
+            box.textContent = hint;
+            return;
+        }
+    }
+
+    if (isMyTurn) {
+        if (phase === 'draw') {
+            if (top && cardPointValue(top) <= 3 && activeIndices.length > 0) {
+                hint = `💡 Coach: Top discard ${top.value}${getSuitSymbol(top.suit)} is worth ${cardPointValue(top)} pts — strong pickup (F)!`;
+            } else {
+                hint = '💡 Coach: Draw from the Deck (D) to look for a low card or a 7/8/9 power.';
+            }
+        } else if (phase === 'action' && myPlayer.hand?.length) {
+            const held = myPlayer.hand[0];
+            const pts = cardPointValue(held);
+            const highestKnown = [...knownEntries].sort((a, b) => b.pts - a.pts)[0];
+            if (pts === -1) {
+                hint = '💡 Coach: Red King is worth -1 pt! Swap it into a high or unknown carrot.';
+            } else if (['7', '8', '9'].includes(held.value) && gameState.drawn_source === 'deck') {
+                hint = `💡 Coach: Discard ${held.value} (X) to trigger Power ${held.value}!`;
+            } else if (highestKnown && highestKnown.pts > pts) {
+                hint = `💡 Coach: Swap ${held.value} (${pts} pts) into your high slot #${highestKnown.idx + 1} (${highestKnown.pts} pts).`;
+            } else if (pts <= 4 && unknownIndices.length) {
+                hint = `💡 Coach: ${held.value} (${pts} pts) is solid — replace an unknown slot like #${unknownIndices[0] + 1}.`;
+            } else {
+                hint = `💡 Coach: ${held.value} (${pts} pts) is steep — discard it (X) if you drew from the Deck.`;
+            }
+        } else if (phase === 'power') {
+            if (gameState.pending_power === '7') {
+                hint = unknownIndices.length
+                    ? `💡 Coach: Power 7 — peek an unknown carrot such as #${unknownIndices[0] + 1}.`
+                    : '💡 Coach: Power 7 — verify any carrot or Skip Power.';
+            } else if (gameState.pending_power === '8') {
+                hint = '💡 Coach: Power 8 — inspect a carrot on the opponent closest to winning.';
+            } else if (gameState.pending_power === '9') {
+                hint = '💡 Coach: Power 9 — blind-swap one of your high known cards with an opponent’s low slot.';
+            }
+        } else if (phase === 'end_turn') {
+            const knownSum = knownEntries.reduce((acc, k) => acc + k.pts, 0);
+            if (unknownIndices.length === 0 && knownSum <= 6) {
+                hint = `💡 Coach: Known total is only ${knownSum} pts — great time to call Cooked (C)!`;
+            } else {
+                hint = '💡 Coach: Click End Turn (E), or keep trimming unknown/high cards next round.';
+            }
+        }
+    }
+
+    box.style.display = 'block';
+    box.textContent = hint;
+}
+
+async function sendReaction(emoji) {
+    if (!roomCode || !playerId) return;
+    try {
+        await apiCall('/react/', 'POST', { player_id: playerId, emoji });
+        await refreshGameState(true);
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+function launchConfetti() {
+    if (typeof document === 'undefined' || !document.body) return;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    const layer = document.getElementById('confetti-layer');
+    if (!layer) return;
+    layer.innerHTML = '';
+    const colors = ['#f5b942', '#4caf50', '#42a5f5', '#ff7043', '#ab47bc', '#ffee58'];
+    for (let i = 0; i < 45; i++) {
+        const piece = document.createElement('span');
+        piece.className = 'confetti-piece';
+        piece.style.left = `${Math.random() * 100}%`;
+        piece.style.background = colors[i % colors.length];
+        piece.style.setProperty('--fall-dur', `${1.6 + Math.random() * 1.1}s`);
+        piece.style.setProperty('--drift-x', `${Math.round((Math.random() - 0.5) * 140)}px`);
+        piece.style.animationDelay = `${Math.random() * 0.35}s`;
+        layer.appendChild(piece);
+    }
+    setTimeout(() => {
+        if (layer) layer.innerHTML = '';
+    }, 2800);
 }
 
 function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator = false) {
@@ -1218,7 +1619,7 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
         return `
             <div class="opponent ${isTheirTurn ? 'active-turn' : ''}" data-player-id="${p.id}">
                 <div class="opponent-header">
-                    <span class="opponent-name">${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${cookedIcon}</span>
+                    <span class="opponent-name"><span class="seat-dot seat-color-${p.position % 8}" aria-hidden="true"></span>${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${cookedIcon}</span>
                     <div style="display:flex;align-items:center;gap:6px;">
                         ${winsBadge}
                         ${takeoverBtn}
@@ -1692,12 +2093,17 @@ async function handleMyCarrotClick(carrotIndex) {
     if (gameState.current_player_id !== playerId) return;
 
     if (gameState.turn_phase === 'action') {
+        const myPlayer = gameState.players.find(p => p.id === playerId);
+        const placedCard = myPlayer?.hand?.[0] || null;
         try {
             await apiCall('/replace-carrot/', 'POST', {
                 player_id: playerId,
                 hand_card_index: 0,
                 carrot_index: carrotIndex,
             });
+            if (placedCard) {
+                playerSeenSlots[carrotIndex] = placedCard;
+            }
             await refreshGameState(true);
         } catch (error) {
             showToast(error.message, 'error');
@@ -1737,8 +2143,16 @@ async function executeMatch(carrotIndex) {
             : 'card';
         if (result.matched) {
             stopAiTimer();
+            const stats = loadCareerStats();
+            stats.snapHits += 1;
+            saveCareerStats(stats);
+            delete playerSeenSlots[carrotIndex];
             showToast(`⚡ Matched ${cardText}! Shed carrot #${carrotIndex + 1} — keep snapping if you have another!`, 'success');
         } else {
+            const stats = loadCareerStats();
+            stats.snapMisses += 1;
+            saveCareerStats(stats);
+            delete playerSeenSlots[carrotIndex];
             showToast(`❌ Flipped ${cardText} — didn't match! Discarded + ${result.penalties_added} penalty carrot(s). Snapping closed.`, 'error');
         }
         await refreshGameState(true);
@@ -1756,6 +2170,7 @@ async function usePowerSeven(carrotIndex) {
             target_carrot_index: carrotIndex,
         });
         if (result.carrot) {
+            playerSeenSlots[carrotIndex] = result.carrot;
             setTempPeek(playerId, carrotIndex, result.carrot, 'PEEK', false);
         }
         await refreshGameState(true);
@@ -1835,6 +2250,9 @@ async function claimCooked() {
     clearTempPeek(false);
     try {
         await apiCall('/claim-cooked/', 'POST', { player_id: playerId });
+        const stats = loadCareerStats();
+        stats.cookedCalls += 1;
+        saveCareerStats(stats);
         showToast('🔥 You claimed Cooked! Everyone (including you) gets one final turn.', 'info');
         await refreshGameState(true);
     } catch (error) {
@@ -1844,6 +2262,7 @@ async function claimCooked() {
 
 async function showGameOver() {
     stopAiTimer();
+    stopReactiveAiTimer();
     stopTurnTimer();
     clearTempPeek(false);
     try {
@@ -1854,8 +2273,28 @@ async function showGameOver() {
         const matchBanner = document.getElementById('match-banner');
         const historyEl = document.getElementById('round-history');
 
-        if (winners.some(w => w.player_id === playerId)) {
+        const roundKey = `${roomCode}:${result.round_number || 1}`;
+        const myEntry = result.scores.find(s => s.player_id === playerId);
+        if (myEntry && recordedRoundKey !== roundKey) {
+            recordedRoundKey = roundKey;
+            const stats = loadCareerStats();
+            stats.roundsPlayed += 1;
+            if (myEntry.is_winner) stats.roundsWon += 1;
+            if (stats.bestScore === null || myEntry.score < stats.bestScore) {
+                stats.bestScore = myEntry.score;
+            }
+            const redKings = (myEntry.carrots || []).filter(
+                c => c.card && c.card.value === 'K' && (c.card.suit === 'hearts' || c.card.suit === 'diamonds')
+            ).length;
+            stats.redKings += redKings;
+            saveCareerStats(stats);
+        }
+
+        const didWin = winners.some(w => w.player_id === playerId)
+            || (result.match_over && result.match_winner_ids?.includes(playerId));
+        if (didWin) {
             SoundFX.win();
+            launchConfetti();
         }
 
         titleEl.textContent = result.match_over
@@ -1951,6 +2390,7 @@ async function showGameOver() {
 function backToLobby() {
     stopPolling();
     stopAiTimer();
+    stopReactiveAiTimer();
     stopTurnTimer();
     aiStepInFlight = false;
     clearTempPeek(false);
@@ -1965,10 +2405,20 @@ function backToLobby() {
     snapMode = false;
     swapSelections = [];
     lastSeenLogId = 0;
+    lastSeenMemoryLogId = 0;
     lastSoundLogId = 0;
     lastAnimatedLogId = 0;
+    lastReactionId = 0;
+    playerSeenSlots = {};
+    recordedRoundKey = null;
     lastBoardRenderKey = '';
     lastTurnPlayerId = null;
+    const qrImg = document.getElementById('room-qr-img');
+    if (qrImg) {
+        qrImg.removeAttribute('src');
+        qrImg.dataset.code = '';
+        qrImg.classList.remove('loaded');
+    }
     syncPreferenceButtons();
 
     showScreen('lobby-screen');
@@ -1985,6 +2435,7 @@ function closeRulesModal() {
 function handleGlobalKeydown(e) {
     if (e.key === 'Escape') {
         closeRulesModal();
+        closeStatsModal();
         if (snapMode) {
             snapMode = false;
             lastBoardRenderKey = '';
@@ -2057,10 +2508,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const nameInput = document.getElementById('player-name');
     const codeInput = document.getElementById('room-code-input');
 
+    const savedName = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_PREFIX + 'playerName') : '';
+    if (nameInput && !nameInput.value && savedName) {
+        nameInput.value = savedName;
+    }
+
     nameInput?.addEventListener('keydown', e => {
         if (e.key === 'Enter') {
-            if (activeLobbyTab === 'solo') createSoloGame();
-            else if (codeInput?.value.trim()) joinRoom();
+            if (codeInput?.value.trim()) joinRoom();
+            else if (activeLobbyTab === 'solo') createSoloGame();
             else createRoom();
         }
     });

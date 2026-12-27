@@ -28,10 +28,37 @@ jobs:
         run: python manage.py makemigrations --check --dry-run
 
       - name: Check JavaScript syntax
-        run: node --check static/js/game.js
+        run: |
+          node --check static/js/game.js
+          node --check e2e/smoke.mjs
 
       - name: Run Django tests
         run: python manage.py test -v 2
 
       - name: Test collectstatic
         run: python manage.py collectstatic --noinput
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright smoke test
+        run: node e2e/smoke.mjs

@@ -1,8 +1,11 @@
+import io
 import json
 import os
 import random
 import re
 import secrets
+
+import segno
 
 from django.conf import settings
 from django.contrib.staticfiles.storage import staticfiles_storage
@@ -363,7 +366,9 @@ def ai_step(request):
         if err_resp:
             return err_resp
 
-        if mode == 'turn':
+        if mode == 'reactive_snap':
+            result = ai_player.execute_reactive_ai_snap(player.room)
+        elif mode == 'turn':
             result = ai_player.execute_ai_turn(
                 player.room,
                 expected_player_id=expected_player_id,
@@ -552,7 +557,7 @@ def timeout_turn_view(request):
 
 
 @csrf_exempt
-@require_http_methods(["POST"])
+@require_http_methods(["GET", "POST"])
 def cron_cleanup_rooms(request):
     expected = os.environ.get('CRON_SECRET', '')
     auth_header = request.headers.get('Authorization', '')
@@ -562,6 +567,51 @@ def cron_cleanup_rooms(request):
 
     deleted = game_logic.cleanup_stale_rooms(48)
     return JsonResponse({'deleted_rooms': deleted})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def react_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    emoji = str(data.get('emoji', '')).strip()
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        rl_resp = _check_rate_limit(request, f'react:{player.id}', limit=6, window_seconds=10)
+        if rl_resp:
+            return rl_resp
+
+        entry, error = game_logic.add_reaction(player, emoji)
+        if error:
+            return json_error(error)
+
+    return JsonResponse({'reaction': entry})
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+def room_qr_svg(request, room_code):
+    code = room_code.strip().upper()
+    if not re.fullmatch(r'[A-Z0-9]{4,8}', code):
+        return json_error("Invalid room code", status=400)
+
+    if not Room.objects.filter(code=code).exists():
+        return json_error("Room not found", status=404)
+
+    invite_url = request.build_absolute_uri(f'/?room={code}')
+    qr = segno.make(invite_url, error='m')
+    buf = io.BytesIO()
+    qr.save(buf, kind='svg', scale=5, border=2, dark='#102a1d', light='#fffdf9', xmldecl=False)
+    resp = HttpResponse(buf.getvalue(), content_type='image/svg+xml')
+    resp['Cache-Control'] = 'public, max-age=86400'
+    return resp
 
 
 @csrf_exempt
@@ -730,8 +780,10 @@ def game_state(request, room_code):
         'deck_count': len(room.deck),
         'discard_pile': room.discard_pile[-1] if room.discard_pile else None,
         'discard_count': len(room.discard_pile),
+        'recent_discards': list(room.discard_pile[-5:]),
         'current_player_id': current_player,
         'action_log': list(room.action_log or []),
+        'reactions': list(room.reactions or []),
         'players': players_data,
     })
     response['ETag'] = etag
@@ -782,6 +834,9 @@ def draw_card(request):
 
         if error:
             return json_error(error)
+
+        if card is None:
+            return JsonResponse({'card': None, 'source': source, 'deck_exhausted': True})
 
     return JsonResponse({'card': card, 'source': source})
 

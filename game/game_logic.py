@@ -8,6 +8,8 @@ from .models import Player, Room, create_deck, card_label, card_score
 
 POWER_VALUES = ('7', '8', '9')
 MAX_LOG_ENTRIES = 15
+ALLOWED_REACTIONS = ('🥕', '🔥', '😱', '👀', '👏', '💀')
+MAX_REACTIONS = 8
 VALID_STARTING_CARROTS = (4, 6)
 VALID_TARGET_SCORES = (0, 50, 100)
 VALID_TURN_TIMERS = (0, 20, 30, 45)
@@ -243,6 +245,7 @@ def start_game(room, increment_round=False, reset_match=False):
     room.pending_power = ''
     room.match_open = False
     room.action_log = []
+    room.reactions = []
     room.turn_started_at = timezone.now()
 
     if players:
@@ -305,7 +308,8 @@ def draw_from_deck(player):
 
     card, reshuffled = draw_from_deck_pile(room)
     if card is None:
-        return None, "No cards left to draw"
+        finish_round_now(room, "🏁 Deck exhausted! Final carrots revealed.")
+        return None, None
 
     player.peekable_slots = []
     for i in range(4):
@@ -661,6 +665,47 @@ def claim_cooked(player):
     return True, None
 
 
+def finish_round_now(room, message="🏁 Game over! Final carrots revealed."):
+    players = get_active_players(room)
+    if not players:
+        return
+
+    room.state = 'finished'
+    room.match_open = False
+    room.turn_phase = 'draw'
+    room.drawn_source = ''
+    room.pending_power = ''
+    room.turn_started_at = None
+
+    scored = [(p, p.calculate_score()) for p in players]
+    min_score = min(score for _, score in scored)
+    round_entries = []
+    for p, score in scored:
+        p.total_score = (p.total_score or 0) + score
+        is_winner = (score == min_score)
+        if is_winner:
+            p.wins = (p.wins or 0) + 1
+        p.save(update_fields=['total_score', 'wins'])
+        round_entries.append({
+            'player_id': p.id,
+            'name': p.name,
+            'score': score,
+            'total_score': p.total_score,
+            'is_winner': is_winner,
+        })
+
+    round_entries.sort(key=lambda e: e['score'])
+    history = list(room.round_history or [])
+    history.append({
+        'round': room.round_number,
+        'scores': round_entries,
+    })
+    room.round_history = history
+
+    _append_log(room, 'finish', message)
+    room.save()
+
+
 def get_next_turn(room, just_claimed_cooked=False):
     players = get_active_players(room)
     if not players:
@@ -668,40 +713,7 @@ def get_next_turn(room, just_claimed_cooked=False):
 
     finishing_player = players[room.current_turn_index % len(players)]
     if not just_claimed_cooked and finishing_player.has_claimed_cooked:
-        room.state = 'finished'
-        room.match_open = False
-        room.turn_phase = 'draw'
-        room.drawn_source = ''
-        room.pending_power = ''
-        room.turn_started_at = None
-
-        scored = [(p, p.calculate_score()) for p in players]
-        min_score = min(score for _, score in scored)
-        round_entries = []
-        for p, score in scored:
-            p.total_score = (p.total_score or 0) + score
-            is_winner = (score == min_score)
-            if is_winner:
-                p.wins = (p.wins or 0) + 1
-            p.save(update_fields=['total_score', 'wins'])
-            round_entries.append({
-                'player_id': p.id,
-                'name': p.name,
-                'score': score,
-                'total_score': p.total_score,
-                'is_winner': is_winner,
-            })
-
-        round_entries.sort(key=lambda e: e['score'])
-        history = list(room.round_history or [])
-        history.append({
-            'round': room.round_number,
-            'scores': round_entries,
-        })
-        room.round_history = history
-
-        _append_log(room, 'finish', "🏁 Game over! Final carrots revealed.")
-        room.save()
+        finish_round_now(room)
         return
 
     room.current_turn_index = (room.current_turn_index + 1) % len(players)
@@ -1031,3 +1043,24 @@ def convert_player_to_bot(host, target_player_id):
     )
     room.save()
     return target, None
+
+
+def add_reaction(player, emoji):
+    if emoji not in ALLOWED_REACTIONS:
+        return None, "Invalid reaction"
+
+    room = player.room
+    reactions = list(room.reactions or [])
+    next_id = (reactions[-1]['id'] + 1) if reactions else 1
+    entry = {
+        'id': next_id,
+        'player_id': player.id,
+        'name': player.name,
+        'emoji': emoji,
+    }
+    reactions.append(entry)
+    if len(reactions) > MAX_REACTIONS:
+        reactions = reactions[-MAX_REACTIONS:]
+    room.reactions = reactions
+    room.save(update_fields=['reactions', 'state_version', 'updated_at'])
+    return entry, None
