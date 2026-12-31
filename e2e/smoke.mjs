@@ -100,6 +100,7 @@ try {
         await endBtn.waitFor({ state: 'visible', timeout: 5000 });
     }
     await endBtn.click();
+    await endBtn.waitFor({ state: 'hidden', timeout: 5000 });
 
     // Clean leave back to lobby
     await page.click('#leave-room-btn');

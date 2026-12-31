@@ -3,6 +3,7 @@ let playerToken = null;
 let roomCode = null;
 let isHost = false;
 let lastKnownIsHost = false;
+let sessionEpoch = 0;
 let gameState = null;
 let currentEtag = null;
 let pollTimer = null;
@@ -901,10 +902,14 @@ function schedulePoll(delayMs = null) {
     stopPolling();
     if (!roomCode) return;
     if (typeof document !== 'undefined' && document.hidden) return;
+    const ep = sessionEpoch;
     const effectiveDelay = delayMs !== null ? delayMs : getPollInterval();
     pollTimer = setTimeout(async () => {
+        if (ep !== sessionEpoch || !roomCode) return;
         await refreshGameState(false);
-        schedulePoll(getPollInterval());
+        if (ep === sessionEpoch && roomCode) {
+            schedulePoll(getPollInterval());
+        }
     }, effectiveDelay);
 }
 
@@ -1046,6 +1051,8 @@ function showNewReactions() {
 
 async function refreshGameState(force = false, { suppressReplay = false } = {}) {
     if (!roomCode) return;
+    const reqEpoch = sessionEpoch;
+    const reqRoom = roomCode;
     try {
         const query = playerId ? `?player_id=${playerId}` : '';
         const headers = {};
@@ -1056,7 +1063,8 @@ async function refreshGameState(force = false, { suppressReplay = false } = {}) 
             headers['If-None-Match'] = currentEtag;
         }
 
-        const response = await fetch(`${API_BASE}/game-state/${roomCode}/${query}`, { method: 'GET', headers });
+        const response = await fetch(`${API_BASE}/game-state/${reqRoom}/${query}`, { method: 'GET', headers });
+        if (reqEpoch !== sessionEpoch || !roomCode || roomCode !== reqRoom) return;
         if (response.status === 304) {
             maybeScheduleAiStep();
             return;
@@ -1073,12 +1081,14 @@ async function refreshGameState(force = false, { suppressReplay = false } = {}) 
             } catch {
                 // fallback message
             }
+            if (reqEpoch !== sessionEpoch || !roomCode || roomCode !== reqRoom) return;
             backToLobby(true);
             showToast(reason, 'info');
             return;
         }
 
         const text = await response.text();
+        if (reqEpoch !== sessionEpoch || !roomCode || roomCode !== reqRoom) return;
         let state = {};
         try {
             state = text ? JSON.parse(text) : {};
@@ -1416,6 +1426,7 @@ async function createSoloGame() {
                 starting_carrots: soloCarrots,
                 target_score: soloTarget,
             });
+            sessionEpoch += 1;
             playerId = result.player_id;
             playerToken = result.player_token;
             roomCode = result.room_code;
@@ -1522,9 +1533,16 @@ function updateRoomSettings() {
 }
 
 async function performLeaveRoom() {
-    if (roomCode && playerId) {
+    sessionEpoch += 1;
+    stopPolling();
+    stopAiTimer();
+    stopReactiveAiTimer();
+    stopTurnTimer();
+    const leavingRoom = roomCode;
+    const leavingPlayer = playerId;
+    if (leavingRoom && leavingPlayer) {
         try {
-            await apiCall('/leave-room/', 'POST', { player_id: playerId });
+            await apiCall('/leave-room/', 'POST', { player_id: leavingPlayer });
         } catch {
             // Room may already be closed
         }
@@ -1557,6 +1575,7 @@ async function createRoom() {
     await withActionLock(async () => {
         try {
             const result = await apiCall('/create-room/', 'POST', { name });
+            sessionEpoch += 1;
             playerId = result.player_id;
             playerToken = result.player_token;
             roomCode = result.room_code;
@@ -1586,6 +1605,7 @@ async function joinRoom() {
     await withActionLock(async () => {
         try {
             const result = await apiCall('/join-room/', 'POST', { name, room_code: code });
+            sessionEpoch += 1;
             playerId = result.player_id;
             playerToken = result.player_token;
             roomCode = result.room_code;
@@ -3107,13 +3127,16 @@ function shareRoundRecap() {
 }
 
 async function showGameOver() {
+    const reqEpoch = sessionEpoch;
+    const reqRoom = roomCode;
     stopAiTimer();
     stopReactiveAiTimer();
     stopTurnTimer();
     clearTempPeek(false);
     clearSavedSeenSlots();
     try {
-        const result = await apiCall(`/scores/${roomCode}/`);
+        const result = await apiCall(`/scores/${reqRoom}/`);
+        if (reqEpoch !== sessionEpoch || !roomCode || roomCode !== reqRoom) return;
         lastGameOverScores = result;
         const winners = result.scores.filter(s => s.is_winner);
         const titleEl = document.getElementById('gameover-title');
@@ -3262,6 +3285,7 @@ async function showGameOver() {
 }
 
 function backToLobby(clearUrl = false) {
+    sessionEpoch += 1;
     stopPolling();
     stopAiTimer();
     stopReactiveAiTimer();
