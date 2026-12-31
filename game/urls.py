@@ -16,6 +16,7 @@ urlpatterns = [
     path('cron/cleanup-rooms/', views.cron_cleanup_rooms, name='cron_cleanup_rooms'),
     path('start-game/', views.start_game, name='start_game'),
     path('play-again/', views.play_again, name='play_again'),
+    path('return-to-waiting/', views.return_to_waiting_view, name='return_to_waiting'),
     path('game-state/<str:room_code>/', views.game_state, name='game_state'),
     path('acknowledge-peek/', views.acknowledge_peek, name='acknowledge_peek'),
     path('draw-card/', views.draw_card, name='draw_card'),

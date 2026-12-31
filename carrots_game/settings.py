@@ -67,6 +67,8 @@ DATABASES = {
         conn_max_age=600,
     )
 }
+if DATABASES['default'].get('ENGINE', '').endswith('sqlite3'):
+    DATABASES['default'].setdefault('OPTIONS', {})['timeout'] = 20
 
 AUTH_PASSWORD_VALIDATORS = []
 

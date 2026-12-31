@@ -1662,3 +1662,221 @@ class TestImprovementsAndLifecycle(TestCase):
         self.assertEqual(r_react.json()['step'], 'reactive_snap')
         hard_bot.refresh_from_db()
         self.assertIsNone(hard_bot.get_carrot(2))
+
+
+# ---------------------------------------------------------------------------
+# Iteration 1 playtest fixes
+# ---------------------------------------------------------------------------
+class TestIteration1Fixes(TestCase):
+
+    def test_ai_never_snaps_red_king(self):
+        room, players = create_started_game(2)
+        bot = players[1]
+        bot.is_ai = True
+        bot.ai_difficulty = 'hard'
+        bot.carrots = [make_card('K', 'hearts'), make_card('5', 'clubs'), make_card('6', 'spades'), make_card('7', 'diamonds')]
+        bot.ai_memory = {'own': {'0': make_card('K', 'hearts')}, 'others': {}}
+        bot.save()
+        room.match_open = True
+        room.discard_pile = [make_card('K', 'spades')]
+        room.save()
+
+        snaps = ai_player.maybe_ai_snap(room, rng=random.Random(1))
+        self.assertIsNone(snaps)
+        bot.refresh_from_db()
+        self.assertEqual(bot.get_carrot(0), make_card('K', 'hearts'))
+
+    def test_ai_replaces_unknown_before_known_low_card(self):
+        room, players = create_started_game(2)
+        bot = players[1]
+        bot.is_ai = True
+        bot.ai_difficulty = 'hard'
+        bot.carrots = [make_card('10', 'spades'), make_card('Q', 'clubs'), make_card('3', 'hearts'), make_card('2', 'diamonds')]
+        bot.ai_memory = {'own': {'2': make_card('3', 'hearts'), '3': make_card('2', 'diamonds')}, 'others': {}}
+        bot.hand = [make_card('K', 'hearts')]
+        bot.save()
+        room.current_turn_index = 1
+        room.turn_phase = 'action'
+        room.drawn_source = 'deck'
+        room.save()
+
+        ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='action', rng=random.Random(1))
+        bot.refresh_from_db()
+        self.assertEqual(bot.get_carrot(0), make_card('K', 'hearts'))
+        self.assertEqual(bot.get_carrot(2), make_card('3', 'hearts'))
+        self.assertEqual(bot.get_carrot(3), make_card('2', 'diamonds'))
+
+    def test_hard_ai_power_9_never_takes_cooked_known_10(self):
+        room, players = create_started_game(2)
+        human, bot = players
+        human.has_claimed_cooked = True
+        human.carrots = [make_card('10', 'spades'), make_card('4', 'hearts'), make_card('5', 'clubs'), make_card('6', 'diamonds')]
+        human.save()
+        bot.is_ai = True
+        bot.ai_difficulty = 'hard'
+        bot.carrots = [make_card('8', 'clubs'), make_card('3', 'hearts'), make_card('2', 'diamonds'), make_card('A', 'spades')]
+        bot.ai_memory = {
+            'own': {'0': make_card('8', 'clubs'), '1': make_card('3', 'hearts'), '2': make_card('2', 'diamonds'), '3': make_card('A', 'spades')},
+            'others': {str(human.id): {'0': make_card('10', 'spades')}},
+        }
+        bot.save()
+        room.current_turn_index = 1
+        room.turn_phase = 'power'
+        room.pending_power = '9'
+        room.save()
+
+        ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='power', rng=random.Random(1))
+        bot.refresh_from_db()
+        human.refresh_from_db()
+        self.assertEqual(human.get_carrot(0), make_card('10', 'spades'))
+        self.assertEqual(bot.get_carrot(0), make_card('4', 'hearts'))
+
+    def test_ai_self_snaps_during_end_turn(self):
+        room, players = create_started_game(2)
+        bot = players[1]
+        bot.is_ai = True
+        bot.ai_difficulty = 'hard'
+        bot.carrots = [make_card('4', 'spades'), make_card('2', 'hearts'), make_card('A', 'clubs'), make_card('3', 'diamonds')]
+        bot.ai_memory = {'own': {'0': make_card('4', 'spades'), '1': make_card('2', 'hearts'), '2': make_card('A', 'clubs'), '3': make_card('3', 'diamonds')}, 'others': {}}
+        bot.save()
+        room.current_turn_index = 1
+        room.turn_phase = 'end_turn'
+        room.match_open = True
+        room.discard_pile = [make_card('4', 'clubs')]
+        room.save()
+
+        res = ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='end_turn', rng=random.Random(0))
+        self.assertTrue(res['acted'])
+        self.assertEqual(res['step'], 'snap')
+        bot.refresh_from_db()
+        self.assertIsNone(bot.get_carrot(0))
+
+    def test_ai_six_carrot_cooked_threshold_scaled(self):
+        room = Room.objects.create(starting_carrots=6)
+        p0 = Player.objects.create(room=room, name='H', position=0)
+        bot = Player.objects.create(room=room, name='B', position=1, is_ai=True, ai_difficulty='hard')
+        game_logic.start_game(room)
+        bot.carrots = [make_card('A', 'hearts'), make_card('A', 'diamonds'), make_card('2', 'clubs'), make_card('2', 'spades'), make_card('A', 'clubs'), make_card('2', 'diamonds')]
+        bot.ai_memory = {'own': {str(i): c for i, c in enumerate(bot.carrots)}, 'others': {}}
+        bot.save()
+        room.current_turn_index = 1
+        room.turn_phase = 'end_turn'
+        room.save()
+
+        ai_player.execute_ai_step(room, expected_player_id=bot.id, expected_phase='end_turn', rng=random.Random(1))
+        bot.refresh_from_db()
+        self.assertTrue(bot.has_claimed_cooked)
+
+    def test_wrong_snap_with_empty_deck_does_not_upgrade_hand(self):
+        room, players = create_started_game(2)
+        p0 = players[0]
+        p0.carrots = [make_card('Q', 'spades'), make_card('2', 'hearts'), make_card('3', 'clubs'), make_card('4', 'diamonds')]
+        p0.save()
+        room.deck = []
+        room.discard_pile = [make_card('5', 'hearts')]
+        room.match_open = True
+        room.save()
+
+        res, err = game_logic.try_match_carrot(p0, 0)
+        self.assertIsNone(err)
+        self.assertFalse(res['matched'])
+        self.assertEqual(res['penalties_added'], 0)
+        p0.refresh_from_db()
+        room.refresh_from_db()
+        self.assertEqual(p0.get_carrot(0), make_card('Q', 'spades'))
+        self.assertFalse(room.match_open)
+
+    def test_latecomer_seeded_with_median_score_and_match_sort(self):
+        room = Room.objects.create(target_score=50, round_number=1)
+        p0 = Player.objects.create(room=room, name='A', position=0, is_host=True, total_score=20)
+        p1 = Player.objects.create(room=room, name='B', position=1, total_score=34)
+        spec = Player.objects.create(room=room, name='Late', position=2, is_spectator=True, total_score=0)
+        game_logic.start_game(room, increment_round=True)
+        spec.refresh_from_db()
+        self.assertEqual(spec.total_score, 34)
+        self.assertFalse(spec.is_spectator)
+
+        # Match complete sorting puts lowest total_score first even if round score is higher
+        p0.carrots = [make_card('K', 'spades')]
+        p0.total_score = 40
+        p0.save()
+        p1.carrots = [make_card('A', 'hearts')]
+        p1.total_score = 55
+        p1.save()
+        spec.carrots = [make_card('2', 'hearts')]
+        spec.total_score = 60
+        spec.save()
+        room.state = 'finished'
+        room.save()
+        scores = game_logic.calculate_scores(room)
+        self.assertEqual(scores[0]['player_id'], p0.id)
+        self.assertTrue(scores[0]['is_match_winner'])
+
+    def test_return_to_waiting_room_endpoint_and_api_hardening(self):
+        room, players = create_started_game(2)
+        host, guest = players
+        host.is_host = True
+        host.save()
+        spec = Player.objects.create(room=room, name='Spec', position=2, is_spectator=True)
+
+        # Spectator blocked from /api/ai-step/
+        r_spec = self.client.post(
+            '/api/ai-step/',
+            data=json.dumps({'player_id': spec.id}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=spec.token,
+        )
+        self.assertEqual(r_spec.status_code, 403)
+
+        # Invalid ?player_id=NaN returns 400
+        r_bad_pid = self.client.get(f'/api/game-state/{room.code}/?player_id=NaN')
+        self.assertEqual(r_bad_pid.status_code, 400)
+
+        # Negative hand_card_index rejected in discard_from_hand
+        room.turn_phase = 'action'
+        room.drawn_source = 'deck'
+        room.save()
+        host.hand = [make_card('5', 'hearts')]
+        host.save()
+        _, err = game_logic.discard_from_hand(host, -5)
+        self.assertEqual(err, 'Invalid hand card index')
+
+        # Canonical URL preserves ?room=
+        r_idx = self.client.get('/?room=AB34XY')
+        self.assertContains(r_idx, '/?room=AB34XY')
+
+        # Return to waiting room (host only, finished state)
+        room.state = 'finished'
+        room.round_history = [{'round': 1, 'scores': []}]
+        room.save()
+        r_nonhost = self.client.post(
+            '/api/return-to-waiting/',
+            data=json.dumps({'player_id': guest.id}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=guest.token,
+        )
+        self.assertEqual(r_nonhost.status_code, 400)
+        r_host = self.client.post(
+            '/api/return-to-waiting/',
+            data=json.dumps({'player_id': host.id}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=host.token,
+        )
+        self.assertEqual(r_host.status_code, 200)
+        room.refresh_from_db()
+        spec.refresh_from_db()
+        self.assertEqual(room.state, 'waiting')
+        self.assertEqual(room.round_number, 2)
+        self.assertFalse(spec.is_spectator)
+
+    def test_invalid_reaction_rejected_before_rate_limit(self):
+        room, players = create_started_game(2)
+        p0 = players[0]
+        for _ in range(8):
+            r = self.client.post(
+                '/api/react/',
+                data=json.dumps({'player_id': p0.id, 'emoji': 'NOPE'}),
+                content_type='application/json',
+                HTTP_X_PLAYER_TOKEN=p0.token,
+            )
+            self.assertEqual(r.status_code, 400)

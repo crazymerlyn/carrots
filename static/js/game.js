@@ -2,16 +2,20 @@ let playerId = null;
 let playerToken = null;
 let roomCode = null;
 let isHost = false;
+let lastKnownIsHost = false;
 let gameState = null;
 let currentEtag = null;
 let pollTimer = null;
 let aiStepTimer = null;
 let aiScheduledKey = null;
 let aiStepInFlight = false;
+let actionInFlight = false;
 let turnTimerInterval = null;
 let timedOutTurnKey = null;
 let serverClockOffsetMs = 0;
 let snapMode = false;
+let snapGraceKey = null;
+let snapGraceUntilMs = 0;
 let swapSelections = [];
 let localTempPeek = null;
 let lastSeenLogId = 0;
@@ -20,25 +24,34 @@ let lastSoundLogId = 0;
 let lastAnimatedLogId = 0;
 let lastReactionId = 0;
 let reactiveAiTimer = null;
-let reactiveScheduledKey = null;
+let reactiveAttemptedKey = null;
+let snapChainCount = 0;
+let snapChainDiscardCount = 0;
 let playerSeenSlots = {};
-let recordedRoundKey = null;
 let lastBoardRenderKey = '';
 let lastTurnPlayerId = null;
+let lastShownGameOverRoundKey = null;
+let lastGameOverScores = null;
 let activeLobbyTab = 'solo';
 let soloNumBots = 2;
 let soloDifficulty = 'medium';
 let soloCarrots = 4;
 let soloTarget = 0;
 let mobileFeedExpanded = false;
+let activeModalId = null;
+let previousFocusEl = null;
+let pendingConfirmFn = null;
+let lastNotifiedTimeoutLogId = 0;
+let lastToggleSnapMs = 0;
 
 const API_BASE = '/api';
 const STORAGE_PREFIX = 'carrots_';
 const STATS_STORAGE_KEY = STORAGE_PREFIX + 'stats_v1';
+const SEEN_SLOTS_STORAGE_KEY = STORAGE_PREFIX + 'seen_slots_v1';
 const BOT_SPEEDS = {
-    chill: { normal: 1250, match: 2200, label: 'Chill', next: 'normal' },
-    normal: { normal: 750, match: 1500, label: 'Normal', next: 'fast' },
-    fast: { normal: 320, match: 850, label: 'Fast', next: 'chill' },
+    chill: { normal: 1250, match: 2200, flight: 420, label: 'Chill', next: 'normal' },
+    normal: { normal: 750, match: 1500, flight: 320, label: 'Normal', next: 'fast' },
+    fast: { normal: 320, match: 850, flight: 180, label: 'Fast', next: 'chill' },
 };
 
 let soundMuted = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_PREFIX + 'soundMuted') === 'true');
@@ -48,16 +61,62 @@ let botSpeed = (typeof localStorage !== 'undefined' && BOT_SPEEDS[localStorage.g
     ? localStorage.getItem(STORAGE_PREFIX + 'botSpeed')
     : 'normal';
 
+function isReducedMotion() {
+    return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+}
+
+function isCoarsePointer() {
+    return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+}
+
+function isRedKing(card) {
+    return Boolean(card && card.value === 'K' && (card.suit === 'hearts' || card.suit === 'diamonds'));
+}
+
+function isCourtCard(card) {
+    return Boolean(card && (card.value === 'J' || card.value === 'Q' || card.value === 'K'));
+}
+
+function isMultiplayerTable() {
+    if (!gameState?.players) return false;
+    return gameState.players.filter(p => !p.is_ai).length > 1;
+}
+
+function hasMultipleHumansOrRemoteHost() {
+    if (!gameState?.players) return false;
+    return gameState.players.filter(p => !p.is_ai && !p.is_spectator).length > 1;
+}
+
+// ---------------------------------------------------------------------------
+// Career Stats (schema-validated, XSS-safe, reload-idempotent)
+// ---------------------------------------------------------------------------
 function defaultCareerStats() {
     return {
         roundsPlayed: 0,
         roundsWon: 0,
+        currentStreak: 0,
+        bestStreak: 0,
+        totalScoreSum: 0,
         bestScore: null,
         snapHits: 0,
         snapMisses: 0,
         redKings: 0,
         cookedCalls: 0,
+        recordedRoundKeys: [],
     };
+}
+
+function sanitizeNonNegInt(val, fallback = 0) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.trunc(n));
+}
+
+function sanitizeNullableInt(val) {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return null;
+    return Math.trunc(n);
 }
 
 function loadCareerStats() {
@@ -65,7 +124,27 @@ function loadCareerStats() {
     try {
         const raw = localStorage.getItem(STATS_STORAGE_KEY);
         if (!raw) return defaultCareerStats();
-        return { ...defaultCareerStats(), ...JSON.parse(raw) };
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return defaultCareerStats();
+        }
+        const rawKeys = Array.isArray(parsed.recordedRoundKeys) ? parsed.recordedRoundKeys : [];
+        const recordedRoundKeys = rawKeys
+            .filter(k => typeof k === 'string')
+            .slice(-80);
+        return {
+            roundsPlayed: sanitizeNonNegInt(parsed.roundsPlayed),
+            roundsWon: sanitizeNonNegInt(parsed.roundsWon),
+            currentStreak: sanitizeNonNegInt(parsed.currentStreak),
+            bestStreak: sanitizeNonNegInt(parsed.bestStreak),
+            totalScoreSum: sanitizeNullableInt(parsed.totalScoreSum) ?? 0,
+            bestScore: sanitizeNullableInt(parsed.bestScore),
+            snapHits: sanitizeNonNegInt(parsed.snapHits),
+            snapMisses: sanitizeNonNegInt(parsed.snapMisses),
+            redKings: sanitizeNonNegInt(parsed.redKings),
+            cookedCalls: sanitizeNonNegInt(parsed.cookedCalls),
+            recordedRoundKeys,
+        };
     } catch {
         return defaultCareerStats();
     }
@@ -73,7 +152,11 @@ function loadCareerStats() {
 
 function saveCareerStats(stats) {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(stats));
+    try {
+        localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(stats));
+    } catch {
+        // Storage quota / privacy mode best-effort
+    }
 }
 
 function renderStatsModal() {
@@ -81,34 +164,225 @@ function renderStatsModal() {
     if (!grid) return;
     const s = loadCareerStats();
     const winRate = s.roundsPlayed > 0 ? `${Math.round((s.roundsWon / s.roundsPlayed) * 100)}%` : '—';
+    const avgScore = s.roundsPlayed > 0 ? `${(s.totalScoreSum / s.roundsPlayed).toFixed(1)} pts` : '—';
     const snapTotal = s.snapHits + s.snapMisses;
     const snapAcc = snapTotal > 0 ? `${Math.round((s.snapHits / snapTotal) * 100)}% (${s.snapHits}/${snapTotal})` : '—';
     const best = s.bestScore !== null ? `${s.bestScore} pts` : '—';
-    grid.innerHTML = `
-        <div class="stat-card"><div class="stat-value">${s.roundsPlayed}</div><div class="stat-label">Rounds Played</div></div>
-        <div class="stat-card"><div class="stat-value">${s.roundsWon} <small style="font-size:0.85rem;">(${winRate})</small></div><div class="stat-label">Rounds Won</div></div>
-        <div class="stat-card"><div class="stat-value">${best}</div><div class="stat-label">Best Round Score</div></div>
-        <div class="stat-card"><div class="stat-value">${snapAcc}</div><div class="stat-label">Snap Accuracy</div></div>
-        <div class="stat-card"><div class="stat-value">${s.redKings}</div><div class="stat-label">Red Kings Landed</div></div>
-        <div class="stat-card"><div class="stat-value">${s.cookedCalls}</div><div class="stat-label">Cooked Calls</div></div>
-    `;
+    const cards = [
+        [String(s.roundsPlayed), 'Rounds Played'],
+        [`${s.roundsWon} (${winRate})`, 'Rounds Won'],
+        [best, 'Best Round Score'],
+        [avgScore, 'Avg Round Score'],
+        [snapAcc, 'Snap Accuracy'],
+        [`${s.currentStreak} (Best ${s.bestStreak})`, 'Win Streak'],
+        [String(s.redKings), 'Red Kings Landed (K♥/K♦)'],
+        [String(s.cookedCalls), 'Cooked Calls'],
+    ];
+    grid.innerHTML = cards.map(([val, label]) => `
+        <div class="stat-card">
+            <div class="stat-value">${escapeHtml(val)}</div>
+            <div class="stat-label">${escapeHtml(label)}</div>
+        </div>
+    `).join('');
 }
 
 function openStatsModal() {
     renderStatsModal();
-    const modal = document.getElementById('stats-modal');
-    if (modal) modal.style.display = 'flex';
+    openModal('stats-modal');
 }
 
 function closeStatsModal() {
-    const modal = document.getElementById('stats-modal');
-    if (modal) modal.style.display = 'none';
+    closeModal('stats-modal');
 }
 
-function resetCareerStats() {
-    saveCareerStats(defaultCareerStats());
-    renderStatsModal();
-    showToast('Career stats reset.', 'info');
+function promptResetCareerStats() {
+    showConfirmModal(
+        'Reset Career Stats?',
+        'This will clear all saved rounds, streaks, snap accuracy, and Red King records on this device.',
+        'Reset Stats',
+        () => {
+            saveCareerStats(defaultCareerStats());
+            renderStatsModal();
+            showToast('Career stats reset.', 'info');
+        }
+    );
+}
+
+// Persist playerSeenSlots in sessionStorage per (roomCode, playerId, round_number)
+function seenSlotsSessionKey() {
+    if (!roomCode || !playerId || !gameState) return null;
+    return `${roomCode}:${playerId}:${gameState.round_number || 1}`;
+}
+
+function saveSeenSlots() {
+    if (typeof sessionStorage === 'undefined') return;
+    const key = seenSlotsSessionKey();
+    if (!key) return;
+    try {
+        sessionStorage.setItem(SEEN_SLOTS_STORAGE_KEY, JSON.stringify({
+            key,
+            slots: playerSeenSlots,
+            lastSeenMemoryLogId,
+        }));
+    } catch {
+        // best-effort
+    }
+}
+
+function loadSeenSlots() {
+    if (typeof sessionStorage === 'undefined') return false;
+    const key = seenSlotsSessionKey();
+    if (!key) return false;
+    try {
+        const raw = sessionStorage.getItem(SEEN_SLOTS_STORAGE_KEY);
+        if (!raw) return false;
+        const parsed = JSON.parse(raw);
+        if (!parsed || parsed.key !== key || typeof parsed.slots !== 'object') return false;
+        playerSeenSlots = parsed.slots || {};
+        if (Number.isFinite(parsed.lastSeenMemoryLogId)) {
+            lastSeenMemoryLogId = parsed.lastSeenMemoryLogId;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function clearSavedSeenSlots() {
+    if (typeof sessionStorage === 'undefined') return;
+    try {
+        sessionStorage.removeItem(SEEN_SLOTS_STORAGE_KEY);
+    } catch {
+        // ignore
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accessible Modal & Confirm Dialog Helpers (focus trap + restore + inert)
+// ---------------------------------------------------------------------------
+function getFocusableElements(container) {
+    if (!container) return [];
+    return Array.from(container.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )).filter(el => {
+        const st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+    });
+}
+
+function openModal(modalId) {
+    const modal = document.getElementById(modalId);
+    if (!modal) return;
+    if (activeModalId && activeModalId !== modalId) {
+        const prev = document.getElementById(activeModalId);
+        if (prev) prev.style.display = 'none';
+    } else if (!activeModalId) {
+        previousFocusEl = document.activeElement;
+    }
+    closeMobileMenu();
+    activeModalId = modalId;
+    modal.style.display = 'flex';
+    const appEl = document.getElementById('app');
+    if (appEl) appEl.inert = true;
+    const heading = modal.querySelector('h3[tabindex="-1"]');
+    if (heading && typeof heading.focus === 'function') {
+        heading.focus();
+    } else {
+        const focusables = getFocusableElements(modal);
+        focusables[0]?.focus?.();
+    }
+}
+
+function closeModal(modalId) {
+    const modal = document.getElementById(modalId);
+    if (!modal || modal.style.display === 'none') return;
+    modal.style.display = 'none';
+    if (activeModalId === modalId) {
+        activeModalId = null;
+        const appEl = document.getElementById('app');
+        if (appEl) appEl.inert = false;
+        const toRestore = previousFocusEl;
+        previousFocusEl = null;
+        if (toRestore && document.contains(toRestore) && typeof toRestore.focus === 'function') {
+            toRestore.focus();
+        }
+    }
+}
+
+function isAnyModalOpen() {
+    return Boolean(activeModalId)
+        || document.getElementById('rules-modal')?.style.display === 'flex'
+        || document.getElementById('stats-modal')?.style.display === 'flex'
+        || document.getElementById('invite-modal')?.style.display === 'flex'
+        || document.getElementById('confirm-modal')?.style.display === 'flex';
+}
+
+function showConfirmModal(title, message, confirmLabel, onConfirm) {
+    const titleEl = document.getElementById('confirm-modal-title');
+    const msgEl = document.getElementById('confirm-modal-msg');
+    const okBtn = document.getElementById('confirm-modal-ok-btn');
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    if (okBtn) okBtn.textContent = confirmLabel || 'Confirm';
+    pendingConfirmFn = onConfirm;
+    openModal('confirm-modal');
+}
+
+function closeConfirmModal() {
+    pendingConfirmFn = null;
+    closeModal('confirm-modal');
+}
+
+function runConfirmedAction() {
+    const fn = pendingConfirmFn;
+    pendingConfirmFn = null;
+    closeModal('confirm-modal');
+    if (typeof fn === 'function') fn();
+}
+
+function openRulesModal() {
+    openModal('rules-modal');
+}
+
+function closeRulesModal() {
+    closeModal('rules-modal');
+}
+
+function openInviteModal() {
+    if (!roomCode) return;
+    const codeEl = document.getElementById('invite-modal-code');
+    if (codeEl) codeEl.textContent = roomCode;
+    const qrImg = document.getElementById('invite-modal-qr-img');
+    if (qrImg && qrImg.dataset.code !== roomCode) {
+        qrImg.classList.remove('loaded');
+        qrImg.onload = () => qrImg.classList.add('loaded');
+        qrImg.dataset.code = roomCode;
+        qrImg.src = `${API_BASE}/room-qr/${encodeURIComponent(roomCode)}.svg`;
+    }
+    const shareBtn = document.getElementById('invite-modal-share-btn');
+    if (shareBtn) {
+        shareBtn.style.display = (typeof navigator !== 'undefined' && typeof navigator.share === 'function') ? 'inline-flex' : 'none';
+    }
+    openModal('invite-modal');
+}
+
+function closeInviteModal() {
+    closeModal('invite-modal');
+}
+
+function toggleMobileMenu() {
+    const actions = document.getElementById('top-bar-actions');
+    const btn = document.getElementById('mobile-menu-btn');
+    if (!actions || !btn) return;
+    const isOpen = actions.classList.toggle('open');
+    btn.setAttribute('aria-expanded', String(isOpen));
+}
+
+function closeMobileMenu() {
+    const actions = document.getElementById('top-bar-actions');
+    const btn = document.getElementById('mobile-menu-btn');
+    if (actions) actions.classList.remove('open');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
 }
 
 function cardPointValue(card) {
@@ -165,16 +439,32 @@ const SoundFX = {
     flip() {
         this._tone(440, 0.06, 'triangle', 0.05, 0, 560);
     },
-    snapHit() {
-        this._tone(587, 0.09, 'sine', 0.08, 0);
-        this._tone(880, 0.14, 'sine', 0.09, 0.06);
+    snapHit(chain = 1) {
+        const boost = Math.pow(1.12, Math.min(chain - 1, 5));
+        this._tone(587 * boost, 0.08, 'sine', 0.08, 0);
+        this._tone(880 * boost, 0.14, 'sine', 0.09, 0.055);
     },
     snapMiss() {
         this._tone(210, 0.18, 'sawtooth', 0.06, 0, 145);
     },
-    power() {
-        this._tone(523, 0.08, 'triangle', 0.07, 0);
-        this._tone(659, 0.11, 'triangle', 0.07, 0.07);
+    power(kind = '7') {
+        if (kind === '8') {
+            this._tone(494, 0.08, 'sine', 0.07, 0);
+            this._tone(740, 0.12, 'triangle', 0.07, 0.07);
+        } else if (kind === '9') {
+            this._tone(587, 0.07, 'triangle', 0.07, 0);
+            this._tone(440, 0.07, 'triangle', 0.07, 0.06);
+            this._tone(659, 0.12, 'triangle', 0.07, 0.12);
+        } else {
+            this._tone(523, 0.08, 'triangle', 0.07, 0);
+            this._tone(659, 0.11, 'triangle', 0.07, 0.07);
+        }
+    },
+    redKing() {
+        this._tone(523, 0.08, 'sine', 0.08, 0);
+        this._tone(659, 0.08, 'sine', 0.08, 0.06);
+        this._tone(784, 0.08, 'sine', 0.08, 0.12);
+        this._tone(1046, 0.18, 'sine', 0.09, 0.18);
     },
     cooked() {
         this._tone(392, 0.09, 'triangle', 0.08, 0);
@@ -198,27 +488,42 @@ function syncPreferenceButtons() {
 
     const soundBtn = document.getElementById('sound-toggle-btn');
     if (soundBtn) {
-        soundBtn.textContent = soundMuted ? '🔇 Muted' : '🔊 Sound';
+        soundBtn.innerHTML = soundMuted
+            ? '<span aria-hidden="true">🔇</span> Muted'
+            : '<span aria-hidden="true">🔊</span> Sound';
         soundBtn.classList.toggle('toggle-on', !soundMuted);
+        soundBtn.setAttribute('aria-pressed', String(!soundMuted));
     }
 
     const deckBtn = document.getElementById('deck-color-btn');
     if (deckBtn) {
-        deckBtn.textContent = fourColorDeck ? '4-Color' : '2-Color';
+        deckBtn.textContent = fourColorDeck ? 'Suits: 4-Color' : 'Suits: 2-Color';
         deckBtn.classList.toggle('toggle-on', fourColorDeck);
+        deckBtn.setAttribute('aria-pressed', String(fourColorDeck));
     }
 
     const coachBtn = document.getElementById('coach-toggle-btn');
     if (coachBtn) {
-        coachBtn.textContent = coachEnabled ? '💡 Coach: On' : '💡 Coach';
-        coachBtn.classList.toggle('toggle-on', coachEnabled);
+        const multiBlocked = isMultiplayerTable();
+        coachBtn.innerHTML = coachEnabled
+            ? '<span aria-hidden="true">💡</span> Coach: On'
+            : '<span aria-hidden="true">💡</span> Coach';
+        coachBtn.classList.toggle('toggle-on', coachEnabled && !multiBlocked);
+        coachBtn.setAttribute('aria-pressed', String(coachEnabled));
+        coachBtn.title = multiBlocked ? 'Coach memory hints are Solo-only' : 'Toggle Coach Hints';
     }
 
     const speedBtn = document.getElementById('bot-speed-btn');
     if (speedBtn) {
+        const onLobbySolo = document.getElementById('lobby-screen')?.classList.contains('active') && activeLobbyTab === 'solo';
         const hasAi = Boolean(gameState?.players?.some(p => p.is_ai));
-        speedBtn.style.display = hasAi ? 'inline-flex' : 'none';
+        speedBtn.style.display = (hasAi || onLobbySolo) ? 'inline-flex' : 'none';
         speedBtn.textContent = `AI: ${BOT_SPEEDS[botSpeed].label}`;
+    }
+
+    const shareWaitingBtn = document.getElementById('share-invite-btn');
+    if (shareWaitingBtn) {
+        shareWaitingBtn.style.display = (typeof navigator !== 'undefined' && typeof navigator.share === 'function') ? 'inline-flex' : 'none';
     }
 }
 
@@ -241,6 +546,9 @@ function toggleCoachMode() {
     coachEnabled = !coachEnabled;
     localStorage.setItem(STORAGE_PREFIX + 'coachEnabled', coachEnabled);
     syncPreferenceButtons();
+    if (coachEnabled && isMultiplayerTable()) {
+        showToast('Coach hints are disabled in multiplayer games to keep memory fair.', 'info');
+    }
     if (gameState && gameState.state === 'playing') {
         const myPlayer = gameState.players.find(p => p.id === playerId);
         const isMyTurn = !myPlayer?.is_spectator && gameState.current_player_id === playerId;
@@ -279,6 +587,11 @@ function showToast(message, type = 'info') {
     setTimeout(() => {
         toast.remove();
     }, 3600);
+}
+
+function clearToasts() {
+    const container = document.getElementById('toast-container');
+    if (container) container.innerHTML = '';
 }
 
 function saveSession() {
@@ -324,10 +637,22 @@ async function apiCall(endpoint, method = 'GET', data = null) {
     }
 
     const response = await fetch(`${API_BASE}${endpoint}`, options);
-    const result = await response.json();
+    const rawText = await response.text();
+    let result = {};
+    try {
+        result = rawText ? JSON.parse(rawText) : {};
+    } catch {
+        const err = new Error(
+            response.ok
+                ? 'Unexpected response from server.'
+                : `Server error (${response.status}). Please try again.`
+        );
+        err.status = response.status;
+        throw err;
+    }
 
     if (!response.ok) {
-        const err = new Error(result.error || 'API error');
+        const err = new Error(result.error || `Request failed (${response.status})`);
         err.status = response.status;
         throw err;
     }
@@ -335,13 +660,35 @@ async function apiCall(endpoint, method = 'GET', data = null) {
     return result;
 }
 
+async function withActionLock(fn) {
+    if (actionInFlight) return false;
+    actionInFlight = true;
+    try {
+        await fn();
+        return true;
+    } finally {
+        actionInFlight = false;
+    }
+}
+
 function showScreen(screenId) {
     document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
     document.getElementById(screenId).classList.add('active');
+    closeMobileMenu();
+    clearToasts();
 
     const leaveBtn = document.getElementById('leave-room-btn');
     if (leaveBtn) {
         leaveBtn.style.display = screenId === 'lobby-screen' ? 'none' : 'inline-flex';
+    }
+    syncPreferenceButtons();
+
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        try {
+            window.scrollTo({ top: 0, behavior: 'instant' });
+        } catch {
+            window.scrollTo(0, 0);
+        }
     }
 }
 
@@ -365,7 +712,6 @@ function stopReactiveAiTimer() {
         clearTimeout(reactiveAiTimer);
         reactiveAiTimer = null;
     }
-    reactiveScheduledKey = null;
 }
 
 function stopTurnTimer() {
@@ -387,7 +733,7 @@ function clearTempPeek(shouldRender = false) {
     }
 }
 
-function setTempPeek(targetPlayerId, carrotIndex, card, label = 'PEEK', isMiss = false) {
+function setTempPeek(targetPlayerId, carrotIndex, card, label = 'PEEK', isMiss = false, durationMs = 6500) {
     clearTempPeek(false);
     const timerId = setTimeout(() => {
         if (localTempPeek && localTempPeek.playerId === targetPlayerId && localTempPeek.carrotIndex === carrotIndex) {
@@ -395,7 +741,7 @@ function setTempPeek(targetPlayerId, carrotIndex, card, label = 'PEEK', isMiss =
             lastBoardRenderKey = '';
             updateUI();
         }
-    }, 4000);
+    }, durationMs);
     localTempPeek = {
         playerId: targetPlayerId,
         carrotIndex,
@@ -408,37 +754,71 @@ function setTempPeek(targetPlayerId, carrotIndex, card, label = 'PEEK', isMiss =
 }
 
 function maybeScheduleAiStep() {
-    if (!gameState || gameState.state !== 'playing' || snapMode) {
+    if (!gameState || gameState.state !== 'playing') {
         stopAiTimer();
         stopReactiveAiTimer();
         return;
     }
+
+    const myPlayer = gameState.players.find(p => p.id === playerId);
+    // Spectators NEVER drive AI steps (prevents multi-client stampedes).
+    if (!myPlayer || myPlayer.is_spectator) {
+        stopAiTimer();
+        stopReactiveAiTimer();
+        return;
+    }
+
+    // Capped non-renewable grace pause when snapMode is toggled on a given discard.
+    const currentDiscardKey = `${roomCode}:${gameState.discard_count || 0}`;
+    if (snapMode && gameState.match_open) {
+        if (snapGraceKey !== currentDiscardKey) {
+            snapGraceKey = currentDiscardKey;
+            snapGraceUntilMs = Date.now() + 2500;
+        }
+        if (Date.now() < snapGraceUntilMs) {
+            stopAiTimer();
+            stopReactiveAiTimer();
+            const remaining = Math.max(100, snapGraceUntilMs - Date.now());
+            aiStepTimer = setTimeout(() => {
+                aiStepTimer = null;
+                maybeScheduleAiStep();
+            }, remaining + 20);
+            aiScheduledKey = `grace:${currentDiscardKey}`;
+            return;
+        }
+    }
+
     const current = gameState.players.find(p => p.id === gameState.current_player_id);
     const speedCfg = BOT_SPEEDS[botSpeed] || BOT_SPEEDS.normal;
+    // Host drives AI steps at normal speed; non-host active clients act only as fallback.
+    const hostFallbackDelay = isHost ? 0 : 2500;
 
     if (!current || !current.is_ai) {
         stopAiTimer();
         const hasActiveAi = gameState.players.some(p => p.is_ai && !p.is_spectator);
-        if (gameState.match_open && hasActiveAi && !aiStepInFlight) {
-            const rKey = `reactive:${roomCode}:${gameState.discard_count || 0}:${gameState.state_version || 0}`;
-            if (!reactiveAiTimer || reactiveScheduledKey !== rKey) {
-                stopReactiveAiTimer();
-                reactiveScheduledKey = rKey;
+        const rKey = `reactive:${roomCode}:${gameState.discard_count || 0}:${gameState.state_version || 0}`;
+        if (gameState.match_open && hasActiveAi && !aiStepInFlight && reactiveAttemptedKey !== rKey) {
+            if (!reactiveAiTimer) {
                 reactiveAiTimer = setTimeout(() => {
                     reactiveAiTimer = null;
-                    triggerReactiveAiSnap();
-                }, speedCfg.match + 500);
+                    triggerReactiveAiSnap(rKey);
+                }, speedCfg.match + 500 + hostFallbackDelay);
             }
-        } else {
+        } else if (!gameState.match_open) {
+            reactiveAttemptedKey = null;
             stopReactiveAiTimer();
         }
         return;
     }
 
     stopReactiveAiTimer();
+    if (!gameState.match_open) {
+        reactiveAttemptedKey = null;
+    }
     if (aiStepInFlight) {
         return;
     }
+
     const desiredKey = `${current.id}:${gameState.turn_phase}:${gameState.state_version || 0}`;
     if (aiStepTimer && aiScheduledKey === desiredKey) {
         return;
@@ -446,7 +826,10 @@ function maybeScheduleAiStep() {
     if (aiStepTimer && aiScheduledKey !== desiredKey) {
         stopAiTimer();
     }
-    const delay = gameState.match_open ? speedCfg.match : speedCfg.normal;
+
+    // Apply match_open delay only once per fresh discard (on draw phase, or end_turn if snap pending)
+    const shouldWaitForMatch = gameState.match_open && gameState.turn_phase === 'draw';
+    const delay = (shouldWaitForMatch ? speedCfg.match : speedCfg.normal) + hostFallbackDelay;
     const expectedId = current.id;
     const expectedPhase = gameState.turn_phase;
     aiScheduledKey = desiredKey;
@@ -457,8 +840,10 @@ function maybeScheduleAiStep() {
     }, delay);
 }
 
-async function triggerReactiveAiSnap() {
+async function triggerReactiveAiSnap(attemptKey) {
     if (aiStepInFlight || !roomCode || !playerId) return;
+    if (reactiveAttemptedKey === attemptKey) return;
+    reactiveAttemptedKey = attemptKey;
     aiStepInFlight = true;
     try {
         const res = await apiCall('/ai-step/', 'POST', {
@@ -519,10 +904,14 @@ function captureBoardRects() {
     if (typeof document.querySelectorAll !== 'function') return rects;
     const deckEl = document.getElementById('deck-pile');
     const discardEl = document.getElementById('discard-pile');
-    const drawnEl = document.getElementById('drawn-tray');
+    // Measure the CARD inside #drawn-tray, never the full tray container!
+    const drawnCardEl = document.querySelector('#drawn-tray .card');
     if (deckEl?.getBoundingClientRect) rects.deck = deckEl.getBoundingClientRect();
     if (discardEl?.getBoundingClientRect) rects.discard = discardEl.getBoundingClientRect();
-    if (drawnEl?.getBoundingClientRect && drawnEl.style.display !== 'none') rects.drawn = drawnEl.getBoundingClientRect();
+    if (drawnCardEl?.getBoundingClientRect) {
+        const tray = document.getElementById('drawn-tray');
+        if (tray && tray.style.display !== 'none') rects.drawn = drawnCardEl.getBoundingClientRect();
+    }
     document.querySelectorAll('.card[data-player-id][data-carrot-index]').forEach(el => {
         if (el.getBoundingClientRect) {
             rects.slots[`${el.dataset.playerId}:${el.dataset.carrotIndex}`] = el.getBoundingClientRect();
@@ -530,7 +919,10 @@ function captureBoardRects() {
     });
     document.querySelectorAll('.opponent[data-player-id]').forEach(el => {
         if (el.getBoundingClientRect) {
-            rects.opponents[el.dataset.playerId] = el.getBoundingClientRect();
+            const firstCard = el.querySelector('.card');
+            rects.opponents[el.dataset.playerId] = firstCard?.getBoundingClientRect
+                ? firstCard.getBoundingClientRect()
+                : el.getBoundingClientRect();
         }
     });
     return rects;
@@ -541,12 +933,31 @@ function playSoundsForNewLogs(prevTurnId) {
     const newEntries = entries.filter(e => e.id > lastSoundLogId);
     if (newEntries.length) {
         lastSoundLogId = entries[entries.length - 1].id;
-        const latest = newEntries[newEntries.length - 1];
-        if (latest.type === 'match_hit') SoundFX.snapHit();
-        else if (latest.type === 'match_miss') SoundFX.snapMiss();
-        else if (latest.type === 'cooked') SoundFX.cooked();
-        else if (latest.type?.startsWith('power_')) SoundFX.power();
-        else if (['draw', 'draw_discard', 'discard', 'replace'].includes(latest.type)) SoundFX.flip();
+        for (const entry of newEntries.slice(-2)) {
+            if (entry.type === 'match_hit') {
+                const disc = gameState?.discard_count || 0;
+                if (snapChainDiscardCount === disc) {
+                    snapChainCount += 1;
+                } else {
+                    snapChainCount = 1;
+                    snapChainDiscardCount = disc;
+                }
+                SoundFX.snapHit(snapChainCount);
+            } else if (entry.type === 'match_miss') {
+                snapChainCount = 0;
+                SoundFX.snapMiss();
+            } else if (entry.type === 'cooked') {
+                SoundFX.cooked();
+            } else if (entry.type === 'power_7' || entry.type === 'power_8' || entry.type === 'power_9') {
+                SoundFX.power(entry.type.slice(-1));
+            } else if (entry.type === 'timeout' && entry.actor_id === playerId && entry.id > lastNotifiedTimeoutLogId) {
+                lastNotifiedTimeoutLogId = entry.id;
+                showToast('⏱️ Your turn timed out and was auto-played.', 'info');
+            } else if (['draw', 'draw_discard', 'discard', 'replace'].includes(entry.type)) {
+                if (entry.type !== 'match_hit') snapChainCount = 0;
+                SoundFX.flip();
+            }
+        }
     }
     if (gameState?.state === 'playing' && prevTurnId !== gameState.current_player_id && gameState.current_player_id === playerId) {
         SoundFX.yourTurn();
@@ -555,25 +966,34 @@ function playSoundsForNewLogs(prevTurnId) {
 
 function syncSeenSlotsFromState(state, myPlayer) {
     const entries = state?.action_log || [];
+    let changed = false;
     for (const entry of entries) {
         if (entry.id <= lastSeenMemoryLogId) continue;
         if ((entry.type === 'power_9' || entry.type === 'match_hit' || entry.type === 'match_miss') && entry.highlights) {
             for (const h of entry.highlights) {
-                if (h.player_id === playerId) {
+                if (h.player_id === playerId && playerSeenSlots[h.carrot_index]) {
                     delete playerSeenSlots[h.carrot_index];
+                    changed = true;
                 }
             }
         }
         lastSeenMemoryLogId = entry.id;
+        changed = true;
     }
-    if (!myPlayer) return;
-    myPlayer.carrots.forEach((c, idx) => {
-        if (c.empty) {
-            delete playerSeenSlots[idx];
-        } else if (c.peeking && c.card) {
-            playerSeenSlots[idx] = c.card;
-        }
-    });
+    if (myPlayer) {
+        myPlayer.carrots.forEach((c, idx) => {
+            if (c.empty) {
+                if (playerSeenSlots[idx]) {
+                    delete playerSeenSlots[idx];
+                    changed = true;
+                }
+            } else if (c.peeking && c.card) {
+                playerSeenSlots[idx] = c.card;
+                changed = true;
+            }
+        });
+    }
+    if (changed) saveSeenSlots();
 }
 
 function showNewReactions() {
@@ -582,7 +1002,7 @@ function showNewReactions() {
     if (!fresh.length) return;
     lastReactionId = list[list.length - 1].id;
 
-    for (const r of fresh) {
+    fresh.forEach((r, idx) => {
         let anchor = null;
         if (r.player_id === playerId) {
             anchor = document.getElementById('my-area');
@@ -593,16 +1013,17 @@ function showNewReactions() {
             anchor = document.querySelector('.center-area');
         }
         const rect = anchor?.getBoundingClientRect?.();
-        if (!rect || !rect.width || typeof document.createElement !== 'function' || !document.body) continue;
+        if (!rect || !rect.width || typeof document.createElement !== 'function' || !document.body) return;
 
+        const jitter = (idx % 3 - 1) * 26;
         const bubble = document.createElement('div');
         bubble.className = 'reaction-bubble';
         bubble.textContent = `${r.emoji} ${r.name}`;
-        bubble.style.left = `${rect.left + rect.width / 2}px`;
-        bubble.style.top = `${Math.max(12, rect.top + 8)}px`;
+        bubble.style.left = `${Math.max(60, Math.min(window.innerWidth - 60, rect.left + rect.width / 2 + jitter))}px`;
+        bubble.style.top = `${Math.max(54, rect.top + 8 + idx * 14)}px`;
         document.body.appendChild(bubble);
         setTimeout(() => bubble.remove(), 2200);
-    }
+    });
 }
 
 async function refreshGameState(force = false) {
@@ -624,12 +1045,28 @@ async function refreshGameState(force = false) {
         }
 
         if (response.status === 404 || response.status === 403) {
-            backToLobby();
-            showToast('Room closed or you were removed from the table.', 'info');
+            let reason = 'Room closed or you were removed from the table.';
+            try {
+                const body = await response.json();
+                if (body?.error) {
+                    if (body.error.includes('AI')) reason = 'Your seat was handed to an AI bot by the host.';
+                    else reason = body.error;
+                }
+            } catch {
+                // fallback message
+            }
+            backToLobby(true);
+            showToast(reason, 'info');
             return;
         }
 
-        const state = await response.json();
+        const text = await response.text();
+        let state = {};
+        try {
+            state = text ? JSON.parse(text) : {};
+        } catch {
+            return;
+        }
         if (!response.ok) {
             throw new Error(state.error || 'API error');
         }
@@ -659,30 +1096,44 @@ async function refreshGameState(force = false) {
         }
         if (!state.match_open) {
             snapMode = false;
+            snapGraceKey = null;
+            snapGraceUntilMs = 0;
+            reactiveAttemptedKey = null;
         }
-        if (prevRound && state.round_number !== prevRound) {
+        if ((prevRound && state.round_number !== prevRound) || (prevState === 'finished' && state.state === 'playing')) {
             lastAnimatedLogId = 0;
             lastSeenLogId = 0;
             lastSeenMemoryLogId = 0;
             lastSoundLogId = 0;
             lastReactionId = 0;
+            lastNotifiedTimeoutLogId = 0;
             playerSeenSlots = {};
-            recordedRoundKey = null;
-            reactiveScheduledKey = null;
+            clearSavedSeenSlots();
+            reactiveAttemptedKey = null;
             lastBoardRenderKey = '';
             timedOutTurnKey = null;
+            lastShownGameOverRoundKey = null;
             clearTempPeek(false);
         }
 
         const myPlayer = state.players.find(p => p.id === playerId);
         if (myPlayer) {
-            isHost = Boolean(myPlayer.is_host);
+            const newIsHost = Boolean(myPlayer.is_host);
+            if (prevState && !lastKnownIsHost && newIsHost) {
+                showToast('👑 You are now the table host!', 'info');
+            }
+            isHost = newIsHost;
+            lastKnownIsHost = newIsHost;
         }
         syncSeenSlotsFromState(state, myPlayer);
 
         syncPreferenceButtons();
 
-        if (state.state === 'playing' && (prevState === 'finished' || (prevRound && state.round_number !== prevRound))) {
+        if (state.state === 'waiting' && prevState && prevState !== 'waiting') {
+            showWaitingScreen();
+            return;
+        }
+        if (state.state === 'playing' && (prevState === 'finished' || prevState === 'waiting' || (prevRound && state.round_number !== prevRound))) {
             showScreen('game-screen');
         }
 
@@ -705,7 +1156,10 @@ function enterInviteMode(code) {
     if (!cleanCode) return;
     switchLobbyTab('multi');
     const codeInput = document.getElementById('room-code-input');
-    if (codeInput) codeInput.value = cleanCode;
+    if (codeInput) {
+        codeInput.value = cleanCode;
+        codeInput.style.display = 'none';
+    }
 
     const banner = document.getElementById('invite-banner');
     const bannerText = document.getElementById('invite-banner-text');
@@ -715,14 +1169,17 @@ function enterInviteMode(code) {
     const joinBtn = document.getElementById('join-room-btn');
 
     if (banner) banner.style.display = 'flex';
-    if (bannerText) bannerText.textContent = `🥕 You're invited to Table ${cleanCode}!`;
+    if (bannerText) bannerText.textContent = `You're invited to Table ${cleanCode}!`;
     if (tabs) tabs.style.display = 'none';
     if (createBtn) createBtn.style.display = 'none';
     if (divider) divider.style.display = 'none';
-    if (joinBtn) joinBtn.textContent = `Join Table ${cleanCode}`;
+    if (joinBtn) {
+        joinBtn.textContent = `Join Table ${cleanCode}`;
+        joinBtn.classList.add('full-width');
+    }
 
     const nameInput = document.getElementById('player-name');
-    if (nameInput && typeof nameInput.focus === 'function') {
+    if (nameInput && !isCoarsePointer() && typeof nameInput.focus === 'function') {
         nameInput.focus();
     }
 }
@@ -733,12 +1190,24 @@ function exitInviteMode() {
     const createBtn = document.getElementById('create-room-btn');
     const divider = document.getElementById('multi-divider');
     const joinBtn = document.getElementById('join-room-btn');
+    const codeInput = document.getElementById('room-code-input');
 
     if (banner) banner.style.display = 'none';
     if (tabs) tabs.style.display = 'grid';
     if (createBtn) createBtn.style.display = 'inline-flex';
     if (divider) divider.style.display = 'flex';
-    if (joinBtn) joinBtn.textContent = 'Join';
+    if (codeInput) {
+        codeInput.value = '';
+        codeInput.style.display = '';
+    }
+    if (joinBtn) {
+        joinBtn.textContent = 'Join';
+        joinBtn.classList.remove('full-width');
+    }
+    if (typeof window !== 'undefined' && window.location?.search && window.history?.replaceState) {
+        window.history.replaceState({}, '', window.location.pathname || '/');
+    }
+    document.getElementById('invite-existing-note')?.remove?.();
     switchLobbyTab('solo');
 }
 
@@ -746,13 +1215,19 @@ async function tryReconnect() {
     const params = new URLSearchParams(window.location.search);
     const urlRoom = params.get('room');
     const cleanUrlRoom = urlRoom ? urlRoom.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) : '';
+    const session = loadSession();
     if (cleanUrlRoom) {
         enterInviteMode(cleanUrlRoom);
+        if (session && session.roomCode !== cleanUrlRoom) {
+            const note = document.createElement('p');
+            note.className = 'invite-existing-note';
+            note.id = 'invite-existing-note';
+            note.textContent = `Note: You are still seated in Table ${session.roomCode} if you return to /.`;
+            document.getElementById('invite-banner')?.after?.(note);
+        }
     }
 
-    const session = loadSession();
     if (!session) return false;
-
     if (cleanUrlRoom && cleanUrlRoom !== session.roomCode) {
         return false;
     }
@@ -761,6 +1236,7 @@ async function tryReconnect() {
     playerToken = session.playerToken;
     roomCode = session.roomCode;
     isHost = session.isHost;
+    lastKnownIsHost = isHost;
 
     try {
         currentEtag = null;
@@ -779,15 +1255,18 @@ async function tryReconnect() {
             throw new Error('Player no longer in room');
         }
         isHost = Boolean(me.is_host);
+        lastKnownIsHost = isHost;
         gameState = state;
         const entries = state.action_log || [];
         lastAnimatedLogId = entries.length ? entries[entries.length - 1].id : 0;
         lastSeenLogId = lastAnimatedLogId;
-        lastSeenMemoryLogId = lastAnimatedLogId;
         lastSoundLogId = lastAnimatedLogId;
         const reacts = state.reactions || [];
         lastReactionId = reacts.length ? reacts[reacts.length - 1].id : 0;
         playerSeenSlots = {};
+        if (!loadSeenSlots()) {
+            lastSeenMemoryLogId = lastAnimatedLogId;
+        }
         syncSeenSlotsFromState(state, me);
         saveSession();
         syncPreferenceButtons();
@@ -802,20 +1281,19 @@ async function tryReconnect() {
         }
         schedulePoll();
         return true;
-    } catch (error) {
+    } catch {
         clearSession();
         playerId = null;
         playerToken = null;
         roomCode = null;
         isHost = false;
+        lastKnownIsHost = false;
         return false;
     }
 }
 
 function showWaitingScreen() {
     document.getElementById('room-code-display').textContent = roomCode;
-    document.getElementById('start-btn').style.display = isHost ? 'inline-flex' : 'none';
-    document.getElementById('waiting-msg').style.display = isHost ? 'none' : 'block';
     const qrImg = document.getElementById('room-qr-img');
     if (qrImg && roomCode && qrImg.dataset.code !== roomCode) {
         qrImg.classList.remove('loaded');
@@ -829,125 +1307,165 @@ function showWaitingScreen() {
 
 function switchLobbyTab(tab) {
     activeLobbyTab = tab;
-    document.getElementById('tab-solo')?.classList.toggle('active', tab === 'solo');
-    document.getElementById('tab-multi')?.classList.toggle('active', tab === 'multi');
+    const soloTab = document.getElementById('tab-solo');
+    const multiTab = document.getElementById('tab-multi');
+    soloTab?.classList.toggle('active', tab === 'solo');
+    soloTab?.setAttribute('aria-selected', String(tab === 'solo'));
+    multiTab?.classList.toggle('active', tab === 'multi');
+    multiTab?.setAttribute('aria-selected', String(tab === 'multi'));
     document.getElementById('panel-solo')?.classList.toggle('active', tab === 'solo');
     document.getElementById('panel-multi')?.classList.toggle('active', tab === 'multi');
+    syncPreferenceButtons();
+}
+
+function updateSegGroup(selector, matchFn) {
+    document.querySelectorAll(selector).forEach(btn => {
+        const active = matchFn(btn);
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+    });
 }
 
 function selectSoloBots(count) {
     soloNumBots = count;
-    document.querySelectorAll('#solo-bots-group .seg-btn').forEach(btn => {
-        btn.classList.toggle('active', Number(btn.dataset.bots) === count);
-    });
+    updateSegGroup('#solo-bots-group .seg-btn', btn => Number(btn.dataset.bots) === count);
 }
 
 function selectSoloDifficulty(diff) {
     soloDifficulty = diff;
-    document.querySelectorAll('#solo-diff-group .seg-btn').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.diff === diff);
-    });
+    updateSegGroup('#solo-diff-group .seg-btn', btn => btn.dataset.diff === diff);
 }
 
 function selectSoloCarrots(count) {
     soloCarrots = count;
-    document.querySelectorAll('#solo-carrots-group .seg-btn').forEach(btn => {
-        btn.classList.toggle('active', Number(btn.dataset.carrots) === count);
-    });
+    updateSegGroup('#solo-carrots-group .seg-btn', btn => Number(btn.dataset.carrots) === count);
+    const label = document.getElementById('quick-rules-carrots');
+    if (label) label.textContent = `${count} face-down carrots`;
 }
 
 function selectSoloTarget(target) {
     soloTarget = target;
-    document.querySelectorAll('#solo-target-group .seg-btn').forEach(btn => {
-        btn.classList.toggle('active', Number(btn.dataset.target) === target);
-    });
+    updateSegGroup('#solo-target-group .seg-btn', btn => Number(btn.dataset.target) === target);
+}
+
+function resetLocalRoundTracking() {
+    currentEtag = null;
+    lastSeenLogId = 0;
+    lastSeenMemoryLogId = 0;
+    lastSoundLogId = 0;
+    lastAnimatedLogId = 0;
+    lastReactionId = 0;
+    lastNotifiedTimeoutLogId = 0;
+    snapChainCount = 0;
+    snapChainDiscardCount = 0;
+    reactiveAttemptedKey = null;
+    snapGraceKey = null;
+    snapGraceUntilMs = 0;
+    playerSeenSlots = {};
+    clearSavedSeenSlots();
+    lastBoardRenderKey = '';
+    lastShownGameOverRoundKey = null;
+    timedOutTurnKey = null;
+    snapMode = false;
+    swapSelections = [];
+    clearTempPeek(false);
 }
 
 async function createSoloGame() {
-    const name = document.getElementById('player-name').value.trim();
-    if (!name) {
-        showToast('Please enter your name', 'error');
-        return;
+    const nameInput = document.getElementById('player-name');
+    const name = (nameInput?.value.trim() || 'You').slice(0, 20);
+    if (nameInput && !nameInput.value.trim()) {
+        nameInput.value = name;
     }
     localStorage.setItem(STORAGE_PREFIX + 'playerName', name);
 
-    try {
-        const result = await apiCall('/create-solo-game/', 'POST', {
-            name,
-            num_bots: soloNumBots,
-            difficulty: soloDifficulty,
-            starting_carrots: soloCarrots,
-            target_score: soloTarget,
-        });
-        playerId = result.player_id;
-        playerToken = result.player_token;
-        roomCode = result.room_code;
-        isHost = true;
-        currentEtag = null;
-        lastSeenLogId = 0;
-        lastSeenMemoryLogId = 0;
-        lastSoundLogId = 0;
-        lastAnimatedLogId = 0;
-        lastReactionId = 0;
-        playerSeenSlots = {};
-        recordedRoundKey = null;
-        lastBoardRenderKey = '';
-
-        saveSession();
-        await refreshGameState(true);
-        showScreen('game-screen');
-        schedulePoll();
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            const result = await apiCall('/create-solo-game/', 'POST', {
+                name,
+                num_bots: soloNumBots,
+                difficulty: soloDifficulty,
+                starting_carrots: soloCarrots,
+                target_score: soloTarget,
+            });
+            playerId = result.player_id;
+            playerToken = result.player_token;
+            roomCode = result.room_code;
+            isHost = true;
+            lastKnownIsHost = true;
+            resetLocalRoundTracking();
+            saveSession();
+            await refreshGameState(true);
+            showScreen('game-screen');
+            schedulePoll();
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function addBot() {
     const select = document.getElementById('bot-difficulty-select');
     const difficulty = select ? select.value : 'medium';
-    try {
-        await apiCall('/add-bot/', 'POST', { player_id: playerId, difficulty });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/add-bot/', 'POST', { player_id: playerId, difficulty });
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function removeBot(botPlayerId) {
-    try {
-        await apiCall('/remove-bot/', 'POST', {
-            player_id: playerId,
-            bot_player_id: botPlayerId,
-        });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/remove-bot/', 'POST', {
+                player_id: playerId,
+                bot_player_id: botPlayerId,
+            });
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function kickPlayer(targetPlayerId) {
-    try {
-        await apiCall('/kick-player/', 'POST', {
-            player_id: playerId,
-            target_player_id: targetPlayerId,
-        });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/kick-player/', 'POST', {
+                player_id: playerId,
+                target_player_id: targetPlayerId,
+            });
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
-async function takeoverBot(targetPlayerId) {
-    try {
-        const res = await apiCall('/takeover-bot/', 'POST', {
-            player_id: playerId,
-            target_player_id: targetPlayerId,
-        });
-        showToast(`🤖 ${res.name} took over seat`, 'info');
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+function takeoverBot(targetPlayerId) {
+    const targetName = gameState?.players?.find(p => p.id === targetPlayerId)?.name || 'this player';
+    showConfirmModal(
+        'Hand Seat to AI Bot?',
+        `Replace ${targetName} with an AI bot for the rest of the round? They won't be able to retake their seat mid-round.`,
+        'Hand to Bot',
+        async () => {
+            await withActionLock(async () => {
+                try {
+                    const res = await apiCall('/takeover-bot/', 'POST', {
+                        player_id: playerId,
+                        target_player_id: targetPlayerId,
+                    });
+                    showToast(`🤖 ${res.name} took over seat`, 'info');
+                    await refreshGameState(true);
+                } catch (error) {
+                    showToast(error.message, 'error');
+                }
+            });
+        }
+    );
 }
 
 async function updateRoomSettings() {
@@ -968,7 +1486,7 @@ async function updateRoomSettings() {
     }
 }
 
-async function leaveRoom() {
+async function performLeaveRoom() {
     if (roomCode && playerId) {
         try {
             await apiCall('/leave-room/', 'POST', { player_id: playerId });
@@ -976,7 +1494,21 @@ async function leaveRoom() {
             // Room may already be closed
         }
     }
-    backToLobby();
+    backToLobby(true);
+}
+
+function leaveRoom() {
+    // Only confirm when leaving an active multiplayer game (>1 human player); Solo leaves immediately!
+    if (gameState?.state === 'playing' && hasMultipleHumansOrRemoteHost()) {
+        showConfirmModal(
+            'Leave Active Game?',
+            'Your seat will be handed to an AI bot so the rest of the table can keep playing.',
+            'Leave Table',
+            performLeaveRoom
+        );
+        return;
+    }
+    performLeaveRoom();
 }
 
 async function createRoom() {
@@ -987,34 +1519,28 @@ async function createRoom() {
     }
     localStorage.setItem(STORAGE_PREFIX + 'playerName', name);
 
-    try {
-        const result = await apiCall('/create-room/', 'POST', { name });
-        playerId = result.player_id;
-        playerToken = result.player_token;
-        roomCode = result.room_code;
-        isHost = true;
-        currentEtag = null;
-        lastSeenLogId = 0;
-        lastSeenMemoryLogId = 0;
-        lastSoundLogId = 0;
-        lastAnimatedLogId = 0;
-        lastReactionId = 0;
-        playerSeenSlots = {};
-        recordedRoundKey = null;
-        lastBoardRenderKey = '';
-
-        saveSession();
-        await refreshGameState(true);
-        showWaitingScreen();
-        schedulePoll();
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            const result = await apiCall('/create-room/', 'POST', { name });
+            playerId = result.player_id;
+            playerToken = result.player_token;
+            roomCode = result.room_code;
+            isHost = true;
+            lastKnownIsHost = true;
+            resetLocalRoundTracking();
+            saveSession();
+            await refreshGameState(true);
+            showWaitingScreen();
+            schedulePoll();
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function joinRoom() {
     const name = document.getElementById('player-name').value.trim();
-    const code = document.getElementById('room-code-input').value.trim().toUpperCase();
+    const code = document.getElementById('room-code-input').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
 
     if (!name || !code) {
         showToast('Enter both your name and a room code', 'error');
@@ -1022,73 +1548,81 @@ async function joinRoom() {
     }
     localStorage.setItem(STORAGE_PREFIX + 'playerName', name);
 
-    try {
-        const result = await apiCall('/join-room/', 'POST', { name, room_code: code });
-        playerId = result.player_id;
-        playerToken = result.player_token;
-        roomCode = result.room_code;
-        isHost = false;
-        currentEtag = null;
-        lastSeenLogId = 0;
-        lastSeenMemoryLogId = 0;
-        lastSoundLogId = 0;
-        lastAnimatedLogId = 0;
-        lastReactionId = 0;
-        playerSeenSlots = {};
-        recordedRoundKey = null;
-        lastBoardRenderKey = '';
-
-        saveSession();
-        await refreshGameState(true);
-        if (result.is_spectator) {
-            showToast('👀 Joined as spectator — you will be dealt in next round!', 'info');
-            if (gameState?.state === 'finished') {
-                await showGameOver();
+    await withActionLock(async () => {
+        try {
+            const result = await apiCall('/join-room/', 'POST', { name, room_code: code });
+            playerId = result.player_id;
+            playerToken = result.player_token;
+            roomCode = result.room_code;
+            isHost = false;
+            lastKnownIsHost = false;
+            resetLocalRoundTracking();
+            saveSession();
+            await refreshGameState(true);
+            if (result.is_spectator) {
+                // Suppress replay storm of old reactions/flights when joining mid-game
+                const entries = gameState?.action_log || [];
+                lastAnimatedLogId = entries.length ? entries[entries.length - 1].id : 0;
+                lastSeenLogId = lastAnimatedLogId;
+                lastSoundLogId = lastAnimatedLogId;
+                lastSeenMemoryLogId = lastAnimatedLogId;
+                const reacts = gameState?.reactions || [];
+                lastReactionId = reacts.length ? reacts[reacts.length - 1].id : 0;
+                showToast('👀 Joined as spectator — you will be dealt in next round!', 'info');
+                if (gameState?.state === 'finished') {
+                    await showGameOver();
+                } else {
+                    showScreen('game-screen');
+                }
             } else {
-                showScreen('game-screen');
+                showWaitingScreen();
             }
-        } else {
-            showWaitingScreen();
+            schedulePoll();
+        } catch (error) {
+            showToast(error.message, 'error');
         }
-        schedulePoll();
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    });
 }
 
 async function startGame() {
-    try {
-        await apiCall('/start-game/', 'POST', { player_id: playerId });
-        lastAnimatedLogId = 0;
-        lastBoardRenderKey = '';
-        await refreshGameState(true);
-        showScreen('game-screen');
-        schedulePoll();
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/start-game/', 'POST', { player_id: playerId });
+            resetLocalRoundTracking();
+            await refreshGameState(true);
+            showScreen('game-screen');
+            schedulePoll();
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function playAgain() {
-    try {
-        await apiCall('/play-again/', 'POST', { player_id: playerId });
-        snapMode = false;
-        swapSelections = [];
-        clearTempPeek(false);
-        lastSeenLogId = 0;
-        lastSeenMemoryLogId = 0;
-        lastSoundLogId = 0;
-        lastAnimatedLogId = 0;
-        lastReactionId = 0;
-        playerSeenSlots = {};
-        recordedRoundKey = null;
-        lastBoardRenderKey = '';
-        await refreshGameState(true);
-        showScreen('game-screen');
-        schedulePoll();
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/play-again/', 'POST', { player_id: playerId });
+            resetLocalRoundTracking();
+            await refreshGameState(true);
+            showScreen('game-screen');
+            schedulePoll();
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
+}
+
+async function returnToWaitingRoom() {
+    await withActionLock(async () => {
+        try {
+            await apiCall('/return-to-waiting/', 'POST', { player_id: playerId });
+            resetLocalRoundTracking();
+            await refreshGameState(true);
+            showWaitingScreen();
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 function copyRoomCode() {
@@ -1106,6 +1640,45 @@ function copyInviteLink() {
         .catch(() => showToast(url, 'info'));
 }
 
+async function shareInviteLink() {
+    if (!roomCode) return;
+    const url = `${window.location.origin}/?room=${encodeURIComponent(roomCode)}`;
+    if (navigator.share) {
+        try {
+            await navigator.share({
+                title: `Join Carrots Table ${roomCode}`,
+                text: `Play Carrots with me! Room code: ${roomCode}`,
+                url,
+            });
+            return;
+        } catch {
+            // User canceled share or share failed — fallback silently
+        }
+    }
+    copyInviteLink();
+}
+
+function syncGameOverHostControls(isMatchOver = false) {
+    const playAgainBtn = document.getElementById('play-again-btn');
+    const returnWaitingBtn = document.getElementById('return-waiting-btn');
+    const waitMsg = document.getElementById('play-again-wait-msg');
+    const isSingleRound = (gameState?.target_score || 0) === 0;
+    if (playAgainBtn && waitMsg) {
+        playAgainBtn.style.display = isHost ? 'inline-flex' : 'none';
+        if (isMatchOver) {
+            playAgainBtn.textContent = 'Start New Match';
+        } else if (isSingleRound) {
+            playAgainBtn.textContent = 'Play Again';
+        } else {
+            playAgainBtn.textContent = 'Play Next Round';
+        }
+        waitMsg.style.display = isHost ? 'none' : 'block';
+    }
+    if (returnWaitingBtn) {
+        returnWaitingBtn.style.display = isHost ? 'inline-flex' : 'none';
+    }
+}
+
 function updateUI() {
     if (!gameState) return;
 
@@ -1116,6 +1689,9 @@ function updateUI() {
             showScreen('game-screen');
         }
         updateGameBoard();
+    } else if (gameState.state === 'finished') {
+        // Keep Game Over host controls synced immediately if host leaves mid-Game-Over!
+        syncGameOverHostControls(Boolean(lastGameOverScores?.match_over));
     }
 }
 
@@ -1175,15 +1751,15 @@ function updateWaitingRoom() {
         <div class="player-item">
             <div class="player-item-left">
                 <div class="position seat-color-${p.position % 8}">${p.position + 1}</div>
-                <span>${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${p.id === playerId ? ' (you)' : ''}</span>
+                <span>${p.is_ai ? '<span aria-hidden="true">🤖</span> ' : ''}${escapeHtml(p.name)}${p.id === playerId ? ' (you)' : ''}</span>
             </div>
-            <div>
+            <div style="display:flex;align-items:center;gap:6px;">
                 ${p.is_host ? '<span class="host-tag">HOST</span>' : ''}
                 ${p.is_ai ? `<span class="bot-tag">${escapeHtml(p.ai_difficulty || 'medium')}</span>` : ''}
                 ${isHost && p.id !== playerId
                     ? (p.is_ai
-                        ? `<button type="button" class="remove-bot-btn" onclick="removeBot(${p.id})" title="Remove bot">✕</button>`
-                        : `<button type="button" class="remove-bot-btn" onclick="kickPlayer(${p.id})" title="Kick player">✕</button>`)
+                        ? `<button type="button" class="remove-bot-btn" onclick="removeBot(${p.id})" title="Remove bot ${escapeHtml(p.name)}" aria-label="Remove bot ${escapeHtml(p.name)}">✕</button>`
+                        : `<button type="button" class="remove-bot-btn" onclick="kickPlayer(${p.id})" title="Kick ${escapeHtml(p.name)}" aria-label="Kick ${escapeHtml(p.name)}">✕</button>`)
                     : ''}
             </div>
         </div>
@@ -1191,22 +1767,34 @@ function updateWaitingRoom() {
 }
 
 function getSuitSymbol(suit) {
-    const symbols = {
-        hearts: '♥',
-        diamonds: '♦',
-        clubs: '♣',
-        spades: '♠',
-    };
+    const symbols = { hearts: '♥', diamonds: '♦', clubs: '♣', spades: '♠' };
     return symbols[suit] || '';
+}
+
+function cardSpokenName(card) {
+    if (!card) return 'unknown card';
+    const names = { A: 'Ace', J: 'Jack', Q: 'Queen', K: 'King' };
+    const r = names[card.value] || card.value;
+    const pts = isRedKing(card) ? ' (Red King, minus 1 point)' : '';
+    return `${r} of ${card.suit}${pts}`;
+}
+
+function cardVisualClasses(card) {
+    const cls = [escapeHtml(card.suit)];
+    if (isCourtCard(card)) cls.push('court-card');
+    if (isRedKing(card)) cls.push('red-king');
+    return cls.join(' ');
 }
 
 function renderCardInner(card) {
     const sym = getSuitSymbol(card.suit);
     const val = escapeHtml(card.value);
+    const rkBadge = isRedKing(card) ? '<span class="red-king-chip" aria-hidden="true">★-1</span>' : '';
     return `
-        <span class="card-corner top-left"><span>${val}</span><span>${sym}</span></span>
-        <span class="card-center-suit">${sym}</span>
-        <span class="card-corner bottom-right"><span>${val}</span><span>${sym}</span></span>
+        <span class="card-corner top-left" aria-hidden="true"><span>${val}</span><span>${sym}</span></span>
+        <span class="card-center-suit" aria-hidden="true">${sym}</span>
+        <span class="card-corner bottom-right" aria-hidden="true"><span>${val}</span><span>${sym}</span></span>
+        ${rkBadge}
     `;
 }
 
@@ -1242,7 +1830,31 @@ function computeBoardRenderKey() {
         swapKey,
         tempKey,
         logLastId,
+        fourColorDeck,
     });
+}
+
+function captureFocusIdentity() {
+    const el = document.activeElement;
+    if (!el || el === document.body) return null;
+    if (el.dataset?.playerId && el.dataset?.carrotIndex !== undefined) {
+        return { kind: 'card', playerId: el.dataset.playerId, carrotIndex: el.dataset.carrotIndex };
+    }
+    if (el.id) {
+        return { kind: 'id', id: el.id };
+    }
+    return null;
+}
+
+function restoreFocusIdentity(ident) {
+    if (!ident || isAnyModalOpen()) return;
+    if (ident.kind === 'card') {
+        const el = document.querySelector(`.card[data-player-id="${ident.playerId}"][data-carrot-index="${ident.carrotIndex}"]`);
+        if (el && el.getAttribute('tabindex') !== null) el.focus();
+    } else if (ident.kind === 'id') {
+        const el = document.getElementById(ident.id);
+        if (el && el.offsetParent !== null) el.focus();
+    }
 }
 
 function updateTurnTimerDisplay() {
@@ -1287,11 +1899,11 @@ function startTurnTimer() {
 }
 
 function getAiStatusText(phase, pendingPower) {
-    if (phase === 'draw') return 'AI drawing...';
-    if (phase === 'action') return 'AI deciding...';
-    if (phase === 'power') return `AI using Power ${pendingPower || ''}...`;
-    if (phase === 'end_turn') return 'AI finishing...';
-    return 'AI thinking...';
+    if (phase === 'draw') return 'drawing...';
+    if (phase === 'action') return 'deciding...';
+    if (phase === 'power') return `Power ${pendingPower || ''}...`;
+    if (phase === 'end_turn') return 'finishing...';
+    return 'thinking...';
 }
 
 function updateGameBoard() {
@@ -1306,6 +1918,11 @@ function updateGameBoard() {
     document.getElementById('round-number').textContent = gameState.round_number || 1;
     document.getElementById('deck-count').textContent = gameState.deck_count;
     document.getElementById('deck-pile-count').textContent = gameState.deck_count;
+
+    const hostPill = document.getElementById('game-host-pill');
+    if (hostPill) {
+        hostPill.style.display = (isHost && isMultiplayerTable()) ? 'inline-flex' : 'none';
+    }
 
     const targetPill = document.getElementById('match-target-pill');
     const targetValEl = document.getElementById('match-target-val');
@@ -1334,11 +1951,12 @@ function updateGameBoard() {
     if (gameState.cooked_by_id) {
         const chef = gameState.players.find(p => p.id === gameState.cooked_by_id);
         const chefName = chef ? chef.name : 'Someone';
+        const scopeLabel = (gameState.target_score || 0) > 0 ? 'ROUND' : 'GAME';
         if (gameState.is_final_turn) {
-            cookedBanner.textContent = `🔥 FINAL TURN OF THE GAME! ${chefName} takes the last turn!`;
+            cookedBanner.textContent = `🔥 FINAL TURN OF THE ${scopeLabel}! ${chefName} takes the last turn!`;
             cookedBanner.className = 'cooked-banner final-turn';
         } else {
-            cookedBanner.textContent = `🔥 ${chefName} claimed their carrots are COOKED! Everyone (including ${chefName}) gets one final turn!`;
+            cookedBanner.textContent = `🔥 ${chefName} claimed COOKED! Everyone (including ${chefName}) gets one final turn!`;
             cookedBanner.className = 'cooked-banner';
         }
         cookedBanner.style.display = 'block';
@@ -1364,41 +1982,47 @@ function updateGameBoard() {
     updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator);
     startTurnTimer();
 
+    const prevPhaseKey = `${gameState.current_player_id}:${gameState.turn_phase}:${gameState.pending_power || ''}:${swapSelections.length}`;
     const renderKey = computeBoardRenderKey();
     if (renderKey !== lastBoardRenderKey) {
+        const savedFocus = captureFocusIdentity();
         lastBoardRenderKey = renderKey;
 
         const deckPile = document.getElementById('deck-pile');
         const canDrawDeck = isMyTurn && phase === 'draw';
-        deckPile.className = `card card-back deck-card ${canDrawDeck ? 'draw-ready interactive' : ''}`;
+        const thinClass = gameState.deck_count < 12 ? 'deck-thin' : '';
+        deckPile.className = `card card-back deck-card ${thinClass} ${canDrawDeck ? 'draw-ready interactive' : ''}`;
         if (canDrawDeck) {
             deckPile.setAttribute('role', 'button');
             deckPile.setAttribute('tabindex', '0');
-            deckPile.setAttribute('aria-label', `Draw from deck (${gameState.deck_count} cards)`);
+            deckPile.setAttribute('aria-label', `Draw from deck (${gameState.deck_count} cards left)`);
         } else {
             deckPile.removeAttribute('role');
             deckPile.removeAttribute('tabindex');
+            deckPile.setAttribute('aria-label', `Deck (${gameState.deck_count} cards left)`);
         }
 
         const discardPile = document.getElementById('discard-pile');
         if (gameState.discard_pile) {
             const card = gameState.discard_pile;
             const canDrawDiscard = isMyTurn && phase === 'draw' && (myPlayer?.active_carrot_count || 0) > 0;
-            discardPile.className = `card face-up ${escapeHtml(card.suit)} discard-card ${canDrawDiscard ? 'draw-ready interactive' : ''}`;
+            discardPile.className = `card face-up ${cardVisualClasses(card)} discard-card ${canDrawDiscard ? 'draw-ready interactive' : ''}`;
             discardPile.innerHTML = renderCardInner(card);
             if (canDrawDiscard) {
                 discardPile.setAttribute('role', 'button');
                 discardPile.setAttribute('tabindex', '0');
-                discardPile.setAttribute('aria-label', `Take ${card.value} of ${card.suit} from discard pile`);
+                discardPile.setAttribute('aria-label', `Take ${cardSpokenName(card)} from discard pile`);
             } else {
                 discardPile.removeAttribute('role');
                 discardPile.removeAttribute('tabindex');
+                discardPile.setAttribute('aria-label', `Discard pile: ${cardSpokenName(card)}`);
             }
         } else {
             discardPile.className = 'card discard-card empty-slot';
             discardPile.innerHTML = '<span>Empty</span>';
             discardPile.removeAttribute('role');
             discardPile.removeAttribute('tabindex');
+            discardPile.setAttribute('aria-label', 'Discard pile empty');
         }
 
         updateOpponents(myPlayer, isMyTurn, phase, highlights);
@@ -1410,8 +2034,25 @@ function updateGameBoard() {
         updateRecentDiscards();
         updateActionButtons(myPlayer, isMyTurn, phase, isSpectator);
         updateActionLog();
+
+        // Auto-focus first opponent card for keyboard targeting on Power 8 / Power 9 step 2
+        if (!isAnyModalOpen() && isMyTurn && phase === 'power' && !snapMode) {
+            if (gameState.pending_power === '8' && savedFocus?.kind !== 'card') {
+                const firstOpp = document.querySelector('#opponents-area .card.interactive');
+                firstOpp?.focus?.();
+            } else if (gameState.pending_power === '9' && swapSelections.length === 1 && swapSelections[0].playerId === playerId) {
+                const firstOpp = document.querySelector('#opponents-area .card.interactive');
+                if (firstOpp) firstOpp.focus();
+                else restoreFocusIdentity(savedFocus);
+            } else {
+                restoreFocusIdentity(savedFocus);
+            }
+        } else {
+            restoreFocusIdentity(savedFocus);
+        }
     }
 
+    void prevPhaseKey;
     maybeScheduleAiStep();
 }
 
@@ -1439,6 +2080,16 @@ function updateCoachHint(myPlayer, isMyTurn, phase) {
         return;
     }
 
+    if (isMultiplayerTable()) {
+        box.style.display = 'block';
+        box.textContent = '💡 Coach Hints are paused in multiplayer games so everyone plays on equal memory.';
+        return;
+    }
+
+    const touch = isCoarsePointer();
+    const verb = touch ? 'Tap' : 'Click';
+    const key = (k) => touch ? '' : ` (${k})`;
+
     const activeIndices = [];
     myPlayer.carrots.forEach((c, idx) => {
         if (!c.empty) activeIndices.push(idx);
@@ -1447,41 +2098,60 @@ function updateCoachHint(myPlayer, isMyTurn, phase) {
         .filter(idx => Boolean(playerSeenSlots[idx]))
         .map(idx => ({ idx, card: playerSeenSlots[idx], pts: cardPointValue(playerSeenSlots[idx]) }));
     const unknownIndices = activeIndices.filter(idx => !playerSeenSlots[idx]);
+    const ptWord = (n) => `${n} ${Math.abs(n) === 1 ? 'pt' : 'pts'}`;
 
-    let hint = '💡 Coach: Watch every discard so you can snap matching ranks!';
+    const hasServerPeeks = myPlayer.carrots.some(c => c.peeking);
     const top = gameState.discard_pile;
+    let hint = '💡 Coach: Watch every discard so you can snap matching ranks for 0 pts!';
 
-    if (gameState.match_open && top) {
-        const matchSlot = knownEntries.find(k => k.card.value === top.value);
+    if (snapMode && top) {
+        hint = `💡 Coach: ${verb} a carrot matching ${top.value} to remove it (0 pts). Wrong guess adds up to 2 penalty carrots.`;
+    } else if (gameState.match_open && top) {
+        // Never suggest snapping a Red King (-1 pt -> 0 pt hurts your score!)
+        const matchSlot = knownEntries.find(k => k.card.value === top.value && k.pts > 0);
         if (matchSlot) {
-            hint = `💡 Coach: You saw a ${top.value} in slot #${matchSlot.idx + 1} — press S to Snap Match!`;
+            hint = `💡 Coach: You saw a ${top.value} in #${matchSlot.idx + 1} (${ptWord(matchSlot.pts)}) — ${verb} Snap Match${key('S')} to shed it!`;
             box.style.display = 'block';
             box.textContent = hint;
             return;
         }
     }
 
-    if (isMyTurn) {
+    if (!snapMode && hasServerPeeks && isMyTurn && phase === 'draw') {
+        hint = `💡 Coach: Memorize your peeked bottom 2 cards — they flip face-down as soon as you draw!`;
+    } else if (!snapMode && isMyTurn) {
         if (phase === 'draw') {
-            if (top && cardPointValue(top) <= 3 && activeIndices.length > 0) {
-                hint = `💡 Coach: Top discard ${top.value}${getSuitSymbol(top.suit)} is worth ${cardPointValue(top)} pts — strong pickup (F)!`;
+            const topPts = top ? cardPointValue(top) : 99;
+            const highestKnown = [...knownEntries].sort((a, b) => b.pts - a.pts)[0];
+            const worthPickup = top && topPts <= 3 && (unknownIndices.length > 0 || (highestKnown && highestKnown.pts > topPts));
+            if (worthPickup) {
+                hint = `💡 Coach: Top discard ${top.value}${getSuitSymbol(top.suit)} is only ${ptWord(topPts)} — strong pickup${key('F')}!`;
             } else {
-                hint = '💡 Coach: Draw from the Deck (D) to look for a low card or a 7/8/9 power.';
+                hint = `💡 Coach: Draw from the Deck${key('D')} to hunt low cards or a 7/8/9 power.`;
             }
         } else if (phase === 'action' && myPlayer.hand?.length) {
             const held = myPlayer.hand[0];
             const pts = cardPointValue(held);
+            const fromDiscard = gameState.drawn_source === 'discard';
             const highestKnown = [...knownEntries].sort((a, b) => b.pts - a.pts)[0];
-            if (pts === -1) {
-                hint = '💡 Coach: Red King is worth -1 pt! Swap it into a high or unknown carrot.';
-            } else if (['7', '8', '9'].includes(held.value) && gameState.drawn_source === 'deck') {
-                hint = `💡 Coach: Discard ${held.value} (X) to trigger Power ${held.value}!`;
+            if (isRedKing(held)) {
+                hint = `💡 Coach: ★ Red King (${held.value}${getSuitSymbol(held.suit)}) is worth -1 pt! Replace a high or unknown carrot.`;
+            } else if (fromDiscard) {
+                if (highestKnown && highestKnown.pts > pts) {
+                    hint = `💡 Coach: You took ${held.value} (${ptWord(pts)}) from Discard — replace #${highestKnown.idx + 1} (${ptWord(highestKnown.pts)}).`;
+                } else if (unknownIndices.length) {
+                    hint = `💡 Coach: You took ${held.value} (${ptWord(pts)}) from Discard — replace an unknown slot like #${unknownIndices[0] + 1}.`;
+                } else {
+                    hint = `💡 Coach: You must replace one of your carrots with ${held.value} (${ptWord(pts)}).`;
+                }
+            } else if (['7', '8', '9'].includes(held.value)) {
+                hint = `💡 Coach: Discard ${held.value}${key('X')} to trigger Power ${held.value}!`;
             } else if (highestKnown && highestKnown.pts > pts) {
-                hint = `💡 Coach: Swap ${held.value} (${pts} pts) into your high slot #${highestKnown.idx + 1} (${highestKnown.pts} pts).`;
+                hint = `💡 Coach: Replace high slot #${highestKnown.idx + 1} (${ptWord(highestKnown.pts)}) with ${held.value} (${ptWord(pts)}).`;
             } else if (pts <= 4 && unknownIndices.length) {
-                hint = `💡 Coach: ${held.value} (${pts} pts) is solid — replace an unknown slot like #${unknownIndices[0] + 1}.`;
+                hint = `💡 Coach: ${held.value} (${ptWord(pts)}) is solid — replace an unknown slot like #${unknownIndices[0] + 1}.`;
             } else {
-                hint = `💡 Coach: ${held.value} (${pts} pts) is steep — discard it (X) if you drew from the Deck.`;
+                hint = `💡 Coach: ${held.value} (${ptWord(pts)}) is steep — discard it${key('X')}.`;
             }
         } else if (phase === 'power') {
             if (gameState.pending_power === '7') {
@@ -1489,16 +2159,16 @@ function updateCoachHint(myPlayer, isMyTurn, phase) {
                     ? `💡 Coach: Power 7 — peek an unknown carrot such as #${unknownIndices[0] + 1}.`
                     : '💡 Coach: Power 7 — verify any carrot or Skip Power.';
             } else if (gameState.pending_power === '8') {
-                hint = '💡 Coach: Power 8 — inspect a carrot on the opponent closest to winning.';
+                hint = '💡 Coach: Power 8 — peek a carrot on the opponent with the fewest cards.';
             } else if (gameState.pending_power === '9') {
-                hint = '💡 Coach: Power 9 — blind-swap one of your high known cards with an opponent’s low slot.';
+                hint = '💡 Coach: Power 9 — blind-swap a high card of yours with an opponent’s low slot.';
             }
         } else if (phase === 'end_turn') {
             const knownSum = knownEntries.reduce((acc, k) => acc + k.pts, 0);
             if (unknownIndices.length === 0 && knownSum <= 6) {
-                hint = `💡 Coach: Known total is only ${knownSum} pts — great time to call Cooked (C)!`;
+                hint = `💡 Coach: Your total is only ${ptWord(knownSum)} — great time to call Cooked${key('C')}!`;
             } else {
-                hint = '💡 Coach: Click End Turn (E), or keep trimming unknown/high cards next round.';
+                hint = `💡 Coach: Finish with End Turn${key('E')} and keep trimming high/unknown cards next turn.`;
             }
         }
     }
@@ -1518,13 +2188,12 @@ async function sendReaction(emoji) {
 }
 
 function launchConfetti() {
-    if (typeof document === 'undefined' || !document.body) return;
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    if (typeof document === 'undefined' || !document.body || isReducedMotion()) return;
     const layer = document.getElementById('confetti-layer');
     if (!layer) return;
     layer.innerHTML = '';
-    const colors = ['#f5b942', '#4caf50', '#42a5f5', '#ff7043', '#ab47bc', '#ffee58'];
-    for (let i = 0; i < 45; i++) {
+    const colors = ['#f5b942', '#ff8a3d', '#66bb6a', '#42a5f5', '#ab47bc', '#ffee58'];
+    for (let i = 0; i < 42; i++) {
         const piece = document.createElement('span');
         piece.className = 'confetti-piece';
         piece.style.left = `${Math.random() * 100}%`;
@@ -1532,15 +2201,14 @@ function launchConfetti() {
         piece.style.setProperty('--fall-dur', `${1.6 + Math.random() * 1.1}s`);
         piece.style.setProperty('--drift-x', `${Math.round((Math.random() - 0.5) * 140)}px`);
         piece.style.animationDelay = `${Math.random() * 0.35}s`;
+        piece.addEventListener('animationend', () => piece.remove());
         layer.appendChild(piece);
     }
-    setTimeout(() => {
-        if (layer) layer.innerHTML = '';
-    }, 2800);
 }
 
 function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator = false) {
     const banner = document.getElementById('phase-banner');
+    const verb = isCoarsePointer() ? 'Tap' : 'Click';
     if (isSpectator) {
         banner.className = 'phase-banner';
         banner.textContent = `Watching ${currentPlayer?.name || 'player'}'s turn...`;
@@ -1548,7 +2216,7 @@ function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator
     }
     if (snapMode) {
         banner.className = 'phase-banner snap-active';
-        banner.textContent = '⚡ Snap Match active — click one of YOUR carrots with the same rank as the top discard (or Cancel Snap).';
+        banner.textContent = `⚡ Snap Match — ${verb} one of YOUR carrots matching ${gameState.discard_pile?.value || 'discard'} (or Cancel Snap).`;
         return;
     }
 
@@ -1558,22 +2226,22 @@ function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator
             const power = gameState.pending_power;
             if (power === '7') {
                 banner.textContent = (myPlayer?.active_carrot_count || 0) === 0
-                    ? 'Power 7: You have no carrots left to peek — click Skip Power.'
-                    : '👁️ Power 7 — Click one of YOUR carrots below to privately peek at it.';
+                    ? `Power 7: No carrots left to peek — ${verb} Skip Power.`
+                    : `👁️ Power 7 — ${verb} one of YOUR carrots to privately peek at it.`;
             } else if (power === '8') {
                 const hasOpp = gameState.players.some(p => p.id !== playerId && p.active_carrot_count > 0);
                 banner.textContent = hasOpp
-                    ? "👁️ Power 8 — Click any OPPONENT'S carrot above to privately inspect it."
-                    : 'Power 8: No opponent carrots left — click Skip Power.';
+                    ? `👁️ Power 8 — ${verb} any OPPONENT'S carrot above to privately inspect it.`
+                    : `Power 8: No opponent carrots left — ${verb} Skip Power.`;
             } else if (power === '9') {
                 const total = gameState.players.reduce((sum, p) => sum + (p.active_carrot_count || 0), 0);
                 if (total < 2) {
-                    banner.textContent = 'Power 9: Fewer than 2 carrots on the table — click Skip Power.';
+                    banner.textContent = `Power 9: Fewer than 2 carrots on the table — ${verb} Skip Power.`;
                 } else if (swapSelections.length === 1) {
                     const s = swapSelections[0];
-                    banner.textContent = `🔄 Power 9 — Selected ${s.playerName} #${s.carrotIndex + 1}. Click a second carrot anywhere on the board to swap!`;
+                    banner.textContent = `🔄 Power 9 — Picked ${s.playerName} #${s.carrotIndex + 1}. ${verb} a second carrot to swap!`;
                 } else {
-                    banner.textContent = '🔄 Power 9 — Click any two carrots directly on the table to blind-swap them!';
+                    banner.textContent = `🔄 Power 9 — ${verb} any two carrots on the table to blind-swap them!`;
                 }
             }
             return;
@@ -1581,15 +2249,16 @@ function updatePhaseBanner(isMyTurn, phase, currentPlayer, myPlayer, isSpectator
 
         banner.className = 'phase-banner my-action';
         if (phase === 'draw') {
-            banner.textContent = 'Step 1: Draw a card from the Deck or take the top Discard card.';
+            const hasServerPeeks = myPlayer?.carrots?.some(c => c.peeking);
+            banner.textContent = hasServerPeeks
+                ? 'Step 1: Memorize your bottom 2 peeked cards, then draw from Deck or Discard (they flip when you draw).'
+                : 'Step 1: Draw from the Deck or take the top Discard card.';
         } else if (phase === 'action') {
-            if (gameState.drawn_source === 'discard') {
-                banner.textContent = 'Step 2: You took from Discard — click one of your carrots below to replace it.';
-            } else {
-                banner.textContent = 'Step 2: Click one of your carrots below to replace it, or Discard your drawn card.';
-            }
+            banner.textContent = gameState.drawn_source === 'discard'
+                ? `Step 2: Took from Discard — ${verb} one of your carrots to replace it.`
+                : `Step 2: ${verb} one of your carrots to replace it, or discard your drawn card.`;
         } else if (phase === 'end_turn') {
-            banner.textContent = 'End of turn: Click End Turn, or call "Carrots are Cooked!" so everyone gets one final turn.';
+            banner.textContent = `End of turn: ${verb} End Turn, or call "Carrots are Cooked!" for a final turn.`;
         }
     } else {
         banner.className = 'phase-banner';
@@ -1605,22 +2274,26 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
     const opponentsArea = document.getElementById('opponents-area');
     const opponents = gameState.players.filter(p => p.id !== playerId && !p.is_spectator);
     const spectators = gameState.players.filter(p => p.is_spectator);
+    opponentsArea.classList.toggle('compact-opponents', opponents.length >= 5);
+
     const canTargetOpp = !snapMode && isMyTurn && phase === 'power' && (gameState.pending_power === '8' || gameState.pending_power === '9');
+    const oppPillLabel = gameState.pending_power === '8' ? 'PEEK?' : 'SWAP?';
 
     const oppHtml = opponents.map(p => {
         const isTheirTurn = gameState.current_player_id === p.id;
         const gridClass = p.carrots.length > 4 ? 'carrots-grid wide' : 'carrots-grid';
-        const winsBadge = p.wins > 0 ? `<span class="badge">🏆 ${p.wins}</span>` : '';
-        const cookedIcon = p.has_claimed_cooked ? ' 🔥' : '';
+        const winsBadge = p.wins > 0 ? `<span class="badge"><span aria-hidden="true">🏆</span> ${p.wins}</span>` : '';
+        const cookedIcon = p.has_claimed_cooked ? ' <span aria-hidden="true">🔥</span>' : '';
+        const safeName = escapeHtml(p.name);
         const takeoverBtn = (isHost && !p.is_ai && !myPlayer?.is_spectator)
-            ? `<button type="button" class="takeover-btn" onclick="takeoverBot(${p.id})" title="Hand seat to AI bot">🤖</button>`
+            ? `<button type="button" class="takeover-btn" onclick="takeoverBot(${p.id})" title="Hand ${safeName}'s seat to AI bot" aria-label="Hand ${safeName}'s seat to AI bot">🤖</button>`
             : '';
 
         return `
             <div class="opponent ${isTheirTurn ? 'active-turn' : ''}" data-player-id="${p.id}">
                 <div class="opponent-header">
-                    <span class="opponent-name"><span class="seat-dot seat-color-${p.position % 8}" aria-hidden="true"></span>${p.is_ai ? '🤖 ' : ''}${escapeHtml(p.name)}${cookedIcon}</span>
-                    <div style="display:flex;align-items:center;gap:6px;">
+                    <span class="opponent-name"><span class="seat-dot seat-color-${p.position % 8}" aria-hidden="true"></span>${p.is_ai ? '<span aria-hidden="true">🤖</span> ' : ''}${safeName}${cookedIcon}</span>
+                    <div style="display:flex;align-items:center;gap:4px;">
                         ${winsBadge}
                         ${takeoverBtn}
                     </div>
@@ -1629,35 +2302,45 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
                     ${p.carrots.map((c, i) => {
                         const hl = highlights.has(`${p.id}:${i}`) ? 'recent-highlight' : '';
                         if (c.empty) {
-                            return `<div class="card empty-slot ${hl}" data-player-id="${p.id}" data-carrot-index="${i}">—</div>`;
+                            return `<div class="card empty-slot ${hl}" data-player-id="${p.id}" data-carrot-index="${i}" aria-label="${safeName} carrot #${i + 1}, cleared">—</div>`;
                         }
 
                         const isTempPeek = localTempPeek && localTempPeek.playerId === p.id && localTempPeek.carrotIndex === i && localTempPeek.card;
                         const isSwapPicked = swapSelections.some(s => s.playerId === p.id && s.carrotIndex === i);
                         const classes = [];
+                        if (hl) classes.push(hl);
                         if (canTargetOpp) classes.push('selectable-power interactive');
                         if (isSwapPicked) classes.push('swap-selected');
-                        if (hl) classes.push(hl);
-                        const a11y = canTargetOpp
-                            ? `role="button" tabindex="0" aria-label="${escapeHtml(p.name)} carrot #${i + 1}"`
+                        const targetPill = (canTargetOpp && !isSwapPicked && !isTempPeek)
+                            ? `<span class="target-pill power-pill" aria-hidden="true">${oppPillLabel}</span>`
                             : '';
+
+                        const shownCard = isTempPeek ? localTempPeek.card : c.card;
+                        const stateDesc = shownCard
+                            ? `${isTempPeek ? 'peeking ' : ''}${cardSpokenName(shownCard)}`
+                            : (isSwapPicked ? 'selected for swap' : 'face down');
+                        const a11y = canTargetOpp
+                            ? `role="button" tabindex="0" aria-label="${safeName} carrot #${i + 1}, ${stateDesc}, ${oppPillLabel}"`
+                            : `aria-label="${safeName} carrot #${i + 1}, ${stateDesc}"`;
 
                         if (isTempPeek) {
                             return `
-                                <div class="card face-up ${escapeHtml(localTempPeek.card.suit)} card-flip-in ${classes.join(' ')}"
+                                <div class="card face-up ${cardVisualClasses(localTempPeek.card)} card-flip-in ${classes.join(' ')}"
                                      data-player-id="${p.id}" data-carrot-index="${i}" ${a11y}
                                      onclick="handleOpponentCarrotClick(${p.id}, ${i})">
-                                    <span class="peek-badge">${escapeHtml(localTempPeek.label)}</span>
+                                    <span class="peek-badge" aria-hidden="true">${escapeHtml(localTempPeek.label)}</span>
                                     ${renderCardInner(localTempPeek.card)}
+                                    <span class="slot-badge" aria-hidden="true">#${i + 1}</span>
                                 </div>
                             `;
                         }
 
                         if (c.card) {
                             return `
-                                <div class="card face-up ${escapeHtml(c.card.suit)} ${classes.join(' ')}"
+                                <div class="card face-up ${cardVisualClasses(c.card)} ${classes.join(' ')}"
                                      data-player-id="${p.id}" data-carrot-index="${i}" ${a11y}
                                      onclick="handleOpponentCarrotClick(${p.id}, ${i})">
+                                    ${targetPill}
                                     ${renderCardInner(c.card)}
                                 </div>
                             `;
@@ -1667,27 +2350,28 @@ function updateOpponents(myPlayer, isMyTurn, phase, highlights) {
                             <div class="card card-back ${classes.join(' ')}"
                                  data-player-id="${p.id}" data-carrot-index="${i}" ${a11y}
                                  onclick="handleOpponentCarrotClick(${p.id}, ${i})">
-                                ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
-                                <span class="slot-badge">#${i + 1}</span>
+                                ${targetPill}
+                                ${isSwapPicked ? '<span class="swap-badge" aria-hidden="true">SWAP 1</span>' : ''}
+                                <span class="slot-badge" aria-hidden="true">#${i + 1}</span>
                             </div>
                         `;
                     }).join('')}
                 </div>
                 <div class="opponent-meta">
-                    <span>Carrots: ${p.active_carrot_count}</span>
-                    <span>${p.hand_count > 0 ? 'Holding card' : (isTheirTurn ? (p.is_ai ? getAiStatusText(phase, gameState.pending_power) : 'Thinking...') : '')}</span>
+                    <span>Cards: ${p.active_carrot_count}</span>
+                    <span>${p.hand_count > 0 ? 'Holding' : (isTheirTurn ? (p.is_ai ? getAiStatusText(phase, gameState.pending_power) : 'Thinking...') : '')}</span>
                 </div>
             </div>
         `;
     }).join('');
 
     const specHtml = spectators.length
-        ? `<div class="opponent" style="min-width:150px;display:flex;flex-direction:column;justify-content:center;gap:6px;">
-                <div class="opponent-name">👀 Spectators</div>
+        ? `<div class="opponent" style="min-width:130px;display:flex;flex-direction:column;justify-content:center;gap:5px;">
+                <div class="opponent-name"><span aria-hidden="true">👀</span> Spectators</div>
                 ${spectators.map(s => `
-                    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.82rem;color:var(--text-muted);">
+                    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.78rem;color:var(--text-muted);gap:6px;">
                         <span>${escapeHtml(s.name)}${s.id === playerId ? ' (you)' : ''}</span>
-                        ${isHost && s.id !== playerId ? `<button type="button" class="remove-bot-btn" onclick="kickPlayer(${s.id})" title="Remove spectator">✕</button>` : ''}
+                        ${isHost && s.id !== playerId ? `<button type="button" class="remove-bot-btn" onclick="kickPlayer(${s.id})" title="Remove spectator ${escapeHtml(s.name)}" aria-label="Remove spectator ${escapeHtml(s.name)}">✕</button>` : ''}
                     </div>
                 `).join('')}
            </div>`
@@ -1701,7 +2385,9 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
 
     const grid = document.getElementById('my-carrots');
     const count = myPlayer.carrots.length;
-    if (count > 6) {
+    if (count > 8) {
+        grid.className = 'carrots-grid cols-5';
+    } else if (count > 6) {
         grid.className = 'carrots-grid cols-4';
     } else if (count > 4) {
         grid.className = 'carrots-grid cols-3';
@@ -1719,10 +2405,10 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
     const ackBtn = document.getElementById('ack-peek-btn');
     if (ackBtn) {
         if (hasServerPeeks) {
-            ackBtn.textContent = 'Hide Bottom 2';
+            ackBtn.innerHTML = 'Hide Bottom 2 <kbd class="kbd-hint">H</kbd>';
             ackBtn.style.display = 'inline-flex';
         } else if (hasTempPeek) {
-            ackBtn.textContent = 'Hide Peek';
+            ackBtn.innerHTML = 'Hide Peek <kbd class="kbd-hint">H</kbd>';
             ackBtn.style.display = 'inline-flex';
         } else {
             ackBtn.style.display = 'none';
@@ -1731,42 +2417,58 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
 
     const scoreHint = document.getElementById('my-score-hint');
     if (scoreHint) {
-        scoreHint.textContent = `(${myPlayer.active_carrot_count} remaining${myPlayer.wins > 0 ? ` · 🏆 ${myPlayer.wins}` : ''})`;
+        scoreHint.textContent = `(${myPlayer.active_carrot_count} left${myPlayer.wins > 0 ? ` · 🏆 ${myPlayer.wins}` : ''})`;
     }
+
+    const myPillHtml = canMatch
+        ? '<span class="target-pill snap-pill" aria-hidden="true">SNAP</span>'
+        : (canReplace
+            ? '<span class="target-pill replace-pill" aria-hidden="true">REPLACE</span>'
+            : (canPowerOwn
+                ? `<span class="target-pill power-pill" aria-hidden="true">${gameState.pending_power === '7' ? 'PEEK?' : 'SWAP?'}</span>`
+                : ''));
 
     grid.innerHTML = myPlayer.carrots.map((c, i) => {
         const hl = highlights.has(`${myPlayer.id}:${i}`) ? 'recent-highlight' : '';
         if (c.empty) {
-            return `<div class="card empty-slot ${hl}" data-player-id="${myPlayer.id}" data-carrot-index="${i}">Cleared</div>`;
+            return `<div class="card empty-slot ${hl}" data-player-id="${myPlayer.id}" data-carrot-index="${i}" aria-label="Your carrot #${i + 1}, cleared">Cleared<span class="slot-badge muted" aria-hidden="true">#${i + 1}</span></div>`;
         }
 
         const isTempPeek = localTempPeek && localTempPeek.playerId === myPlayer.id && localTempPeek.carrotIndex === i && localTempPeek.card;
         const isSwapPicked = swapSelections.some(s => s.playerId === myPlayer.id && s.carrotIndex === i);
         const classes = [];
+        if (hl) classes.push(hl);
         if (canMatch) classes.push('selectable-match interactive');
         else if (canPowerOwn) classes.push('selectable-power interactive');
         else if (canReplace) classes.push('selectable-replace interactive');
         if (isSwapPicked) classes.push('swap-selected');
-        if (hl) classes.push(hl);
-        const a11y = isInteractive
-            ? `role="button" tabindex="0" aria-label="Your carrot #${i + 1}"`
-            : '';
 
         const displayCard = isTempPeek ? localTempPeek.card : c.card;
+        const stateAction = canMatch ? ', tap to snap' : (canReplace ? ', tap to replace' : (canPowerOwn ? (gameState.pending_power === '7' ? ', tap to peek' : ', tap to swap') : ''));
+        const cardDesc = displayCard
+            ? `peeking ${cardSpokenName(displayCard)}`
+            : (isSwapPicked ? 'selected for swap' : 'face down');
+        const a11y = isInteractive
+            ? `role="button" tabindex="0" aria-label="Your carrot #${i + 1}, ${cardDesc}${stateAction}"`
+            : `aria-label="Your carrot #${i + 1}, ${cardDesc}"`;
+
+        const pillHere = (!isSwapPicked && !isTempPeek && !c.peeking) ? myPillHtml : '';
+
         if (displayCard) {
             const animClass = isTempPeek ? (localTempPeek.isMiss ? 'card-flip-in card-shake' : 'card-flip-in') : '';
             const badgeHtml = isTempPeek
-                ? `<span class="peek-badge ${localTempPeek.isMiss ? 'miss-badge' : ''}">${escapeHtml(localTempPeek.label)}</span>`
-                : (c.peeking ? '<span class="peek-badge">PEEK</span>' : '');
+                ? `<span class="peek-badge ${localTempPeek.isMiss ? 'miss-badge' : ''}" aria-hidden="true">${escapeHtml(localTempPeek.label)}</span>`
+                : (c.peeking ? '<span class="peek-badge" aria-hidden="true">PEEK</span>' : '');
             return `
-                <div class="card face-up ${escapeHtml(displayCard.suit)} ${animClass} ${classes.join(' ')}"
+                <div class="card face-up ${cardVisualClasses(displayCard)} ${animClass} ${classes.join(' ')}"
                      data-player-id="${myPlayer.id}"
                      data-carrot-index="${i}" ${a11y}
                      onclick="handleMyCarrotClick(${i})">
                     ${badgeHtml}
-                    ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
+                    ${pillHere}
+                    ${isSwapPicked ? '<span class="swap-badge" aria-hidden="true">SWAP 1</span>' : ''}
                     ${renderCardInner(displayCard)}
-                    <span class="slot-badge">#${i + 1}</span>
+                    <span class="slot-badge" aria-hidden="true">#${i + 1}</span>
                 </div>
             `;
         }
@@ -1776,8 +2478,9 @@ function updateMyCarrots(myPlayer, isMyTurn, phase, highlights) {
                  data-player-id="${myPlayer.id}"
                  data-carrot-index="${i}" ${a11y}
                  onclick="handleMyCarrotClick(${i})">
-                ${isSwapPicked ? '<span class="swap-badge">SWAP 1</span>' : ''}
-                <span class="slot-badge">#${i + 1}</span>
+                ${pillHere}
+                ${isSwapPicked ? '<span class="swap-badge" aria-hidden="true">SWAP 1</span>' : ''}
+                <span class="slot-badge" aria-hidden="true">#${i + 1}</span>
             </div>
         `;
     }).join('');
@@ -1795,19 +2498,30 @@ function updateDrawnTray(myPlayer, isMyTurn, phase) {
 
     const card = hand[0];
     const fromDiscard = gameState.drawn_source === 'discard';
+    const powerTagMap = { '7': '7 · Peek Own', '8': '8 · Peek Foe', '9': '9 · Blind Swap' };
+    const specialTag = isRedKing(card)
+        ? '<span class="drawn-tray-power-tag red-king-tag">★ Red King · -1 pt!</span>'
+        : (!fromDiscard && powerTagMap[card.value]
+            ? `<span class="drawn-tray-power-tag">${powerTagMap[card.value]}</span>`
+            : '');
+    const titlePrefix = isRedKing(card)
+        ? '★ Red King (-1 pt)'
+        : `${fromDiscard ? 'Discard' : 'Deck'}: ${escapeHtml(card.value)}${getSuitSymbol(card.suit)}`;
+
     tray.style.display = 'flex';
     tray.innerHTML = `
-        <div class="card face-up ${escapeHtml(card.suit)} selected card-flip-in">
+        <div class="card face-up ${cardVisualClasses(card)} selected card-flip-in" aria-label="Drawn card: ${cardSpokenName(card)}">
             ${renderCardInner(card)}
         </div>
         <div class="drawn-tray-info">
-            <div class="drawn-tray-title">Drawn from ${fromDiscard ? 'Discard' : 'Deck'}: ${escapeHtml(card.value)}${getSuitSymbol(card.suit)}</div>
+            <div class="drawn-tray-title">${titlePrefix}</div>
+            ${specialTag}
             <div class="drawn-tray-hint">
                 ${fromDiscard
-                    ? 'Click any of your carrots below to replace it with this card.'
-                    : 'Click one of your carrots below to swap, or discard this card.'}
+                    ? 'Pick one of your carrots below to replace.'
+                    : 'Pick a carrot to swap, or discard this card.'}
             </div>
-            ${!fromDiscard ? '<button type="button" onclick="discardCard()" class="btn secondary small">Discard Drawn Card</button>' : ''}
+            ${!fromDiscard ? '<button type="button" onclick="discardCard()" class="btn secondary small">Discard Drawn Card <kbd class="kbd-hint">X</kbd></button>' : ''}
         </div>
     `;
 }
@@ -1820,28 +2534,25 @@ function updateActionButtons(myPlayer, isMyTurn, phase, isSpectator = false) {
     }
     const buttons = [];
 
-    if (isMyTurn && phase === 'action' && gameState.drawn_source === 'deck') {
-        buttons.push(`<button type="button" onclick="discardCard()" class="btn secondary">Discard Drawn Card</button>`);
-    }
-
+    // NOTE: Single "Discard Drawn Card" button lives inside #drawn-tray (no duplicate!)
     if (isMyTurn && phase === 'power' && gameState.pending_power) {
         if (gameState.pending_power === '9' && swapSelections.length > 0) {
-            buttons.push(`<button type="button" onclick="resetSwapSelection()" class="btn secondary">Clear Selection</button>`);
+            buttons.push(`<button type="button" onclick="resetSwapSelection()" class="btn secondary small">Clear Selection</button>`);
         }
-        buttons.push(`<button type="button" onclick="skipPower()" class="btn ghost">Skip Power ${escapeHtml(gameState.pending_power)}</button>`);
+        buttons.push(`<button type="button" onclick="skipPower()" class="btn ghost small">Skip Power ${escapeHtml(gameState.pending_power)} <kbd class="kbd-hint">X</kbd></button>`);
     }
 
     if (isMyTurn && phase === 'end_turn') {
-        buttons.push(`<button type="button" onclick="endTurn()" class="btn primary">End Turn</button>`);
+        buttons.push(`<button type="button" onclick="endTurn()" class="btn primary">End Turn <kbd class="kbd-hint">E</kbd></button>`);
         if (!gameState.cooked_by_id) {
-            buttons.push(`<button type="button" onclick="claimCooked()" class="btn warning">🔥 Carrots are Cooked!</button>`);
+            buttons.push(`<button type="button" onclick="claimCooked()" class="btn warning"><span aria-hidden="true">🔥</span> Carrots are Cooked! <kbd class="kbd-hint">C</kbd></button>`);
         }
     }
 
     if (gameState.match_open && gameState.discard_pile && (myPlayer?.active_carrot_count || 0) > 0) {
         buttons.push(`
             <button type="button" onclick="toggleSnapMode()" class="btn snap-btn ${snapMode ? 'active-snap' : ''}">
-                ${snapMode ? 'Cancel Snap' : `⚡ Snap Match (${escapeHtml(gameState.discard_pile.value)})`}
+                ${snapMode ? 'Cancel Snap' : `<span aria-hidden="true">⚡</span> Snap Match (${escapeHtml(gameState.discard_pile.value)}) <kbd class="kbd-hint">S</kbd>`}
             </button>
         `);
     }
@@ -1858,6 +2569,7 @@ function toggleMobileFeed() {
     }
     if (btn) {
         btn.textContent = mobileFeedExpanded ? 'Hide' : 'Show';
+        btn.setAttribute('aria-expanded', String(mobileFeedExpanded));
     }
 }
 
@@ -1884,27 +2596,39 @@ function updateActionLog() {
     }
 }
 
-function animateCardFlight(fromRect, toRect, innerHtml, extraClasses, durationMs = 420) {
+// ---------------------------------------------------------------------------
+// Fixed Card-Flight Animations (uniform scale, reduced-motion safe, speed-scaled)
+// ---------------------------------------------------------------------------
+function animateCardFlight(fromRect, toRect, innerHtml, extraClasses, durationMs = null) {
+    if (isReducedMotion()) return;
     if (!fromRect || !toRect || !fromRect.width || !toRect.width) return;
     if (typeof document.createElement !== 'function' || !document.body) return;
 
+    const effectiveDur = durationMs !== null ? durationMs : (BOT_SPEEDS[botSpeed]?.flight || 320);
+    // Clamp card width to realistic card proportions so flyers never stretch into banners
+    const flyW = Math.min(86, Math.max(40, fromRect.width));
+    const flyH = Math.min(120, Math.max(56, fromRect.height));
+    const startX = fromRect.left + (fromRect.width - flyW) / 2;
+    const startY = fromRect.top + (fromRect.height - flyH) / 2;
+    const endX = toRect.left + (toRect.width - flyW) / 2;
+    const endY = toRect.top + (toRect.height - flyH) / 2;
+    const uniformScale = Math.max(0.45, Math.min(1.25, Math.min(toRect.width / flyW, toRect.height / flyH)));
+
     const flyer = document.createElement('div');
     flyer.className = `card flying-card ${extraClasses}`;
-    flyer.style.left = `${fromRect.left}px`;
-    flyer.style.top = `${fromRect.top}px`;
-    flyer.style.width = `${fromRect.width}px`;
-    flyer.style.height = `${fromRect.height}px`;
+    flyer.style.setProperty('--flight-dur', `${effectiveDur}ms`);
+    flyer.style.left = `${startX}px`;
+    flyer.style.top = `${startY}px`;
+    flyer.style.width = `${flyW}px`;
+    flyer.style.height = `${flyH}px`;
     flyer.style.transform = 'translate3d(0, 0, 0) scale(1)';
     flyer.innerHTML = innerHtml || '';
     document.body.appendChild(flyer);
 
-    const dx = (toRect.left + toRect.width / 2) - (fromRect.left + fromRect.width / 2);
-    const dy = (toRect.top + toRect.height / 2) - (fromRect.top + fromRect.height / 2);
-    const scaleX = toRect.width / fromRect.width;
-    const scaleY = toRect.height / fromRect.height;
-
+    const dx = endX - startX;
+    const dy = endY - startY;
     const startFlight = () => {
-        flyer.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scaleX}, ${scaleY})`;
+        flyer.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${uniformScale})`;
     };
     if (typeof window.requestAnimationFrame === 'function') {
         window.requestAnimationFrame(() => window.requestAnimationFrame(startFlight));
@@ -1912,13 +2636,11 @@ function animateCardFlight(fromRect, toRect, innerHtml, extraClasses, durationMs
         setTimeout(startFlight, 16);
     }
 
-    setTimeout(() => {
-        flyer.remove();
-    }, durationMs + 60);
+    setTimeout(() => flyer.remove(), effectiveDur + 60);
 }
 
 function pulseElement(el, className, durationMs = 360) {
-    if (!el || !el.classList) return;
+    if (!el || !el.classList || isReducedMotion()) return;
     el.classList.remove(className);
     if (el.offsetWidth !== undefined) void el.offsetWidth;
     el.classList.add(className);
@@ -1930,6 +2652,7 @@ function runNewLogAnimations(preRects) {
     const newEntries = entries.filter(e => e.id > lastAnimatedLogId);
     if (!newEntries.length) return;
     lastAnimatedLogId = entries[entries.length - 1].id;
+    if (isReducedMotion()) return;
 
     const postRects = captureBoardRects();
     const deckRect = preRects.deck || postRects.deck;
@@ -1945,9 +2668,11 @@ function runNewLogAnimations(preRects) {
                 : (postRects.opponents[entry.actor_id] || preRects.opponents[entry.actor_id]);
 
             if (entry.type === 'start') {
-                document.querySelectorAll('#my-carrots .card').forEach((el, i) => {
+                const cards = document.querySelectorAll('#my-carrots .card');
+                const clearMs = 380 + cards.length * 60;
+                cards.forEach((el, i) => {
                     el.style.setProperty('--deal-order', i);
-                    pulseElement(el, 'card-deal-in', 550);
+                    pulseElement(el, 'card-deal-in', clearMs);
                 });
                 pulseElement(discardEl, 'card-land', 320);
             } else if (entry.type === 'draw') {
@@ -1955,16 +2680,20 @@ function runNewLogAnimations(preRects) {
                 animateCardFlight(deckRect, targetRect, '', 'card-back');
             } else if (entry.type === 'draw_discard' && entry.card) {
                 const targetRect = entry.actor_id === playerId ? postRects.drawn : actorCardRect;
-                animateCardFlight(discardPre, targetRect, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
+                animateCardFlight(discardPre, targetRect, renderCardInner(entry.card), `face-up ${cardVisualClasses(entry.card)}`);
             } else if (entry.type === 'discard' && entry.card) {
                 const fromRect = entry.actor_id === playerId ? (preRects.drawn || deckRect) : actorCardRect;
-                animateCardFlight(fromRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
-                pulseElement(discardEl, 'card-land', 340);
+                animateCardFlight(fromRect, discardPost, renderCardInner(entry.card), `face-up ${cardVisualClasses(entry.card)}`);
+                pulseElement(discardEl, 'card-land', 300);
             } else if (entry.type === 'replace' && entry.card && hl) {
                 const slotKey = `${hl.player_id}:${hl.carrot_index}`;
                 const slotRect = preRects.slots[slotKey] || postRects.slots[slotKey];
-                animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
-                pulseElement(discardEl, 'card-land', 340);
+                const trayFrom = entry.actor_id === playerId ? preRects.drawn : actorCardRect;
+                if (trayFrom && slotRect) {
+                    animateCardFlight(trayFrom, slotRect, '', 'card-back');
+                }
+                animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${cardVisualClasses(entry.card)}`);
+                pulseElement(discardEl, 'card-land', 300);
             } else if (entry.type === 'power_9' && entry.highlights && entry.highlights.length >= 2) {
                 const k1 = `${entry.highlights[0].player_id}:${entry.highlights[0].carrot_index}`;
                 const k2 = `${entry.highlights[1].player_id}:${entry.highlights[1].carrot_index}`;
@@ -1975,24 +2704,31 @@ function runNewLogAnimations(preRects) {
             } else if (entry.type === 'match_hit' && entry.card && hl) {
                 const slotKey = `${hl.player_id}:${hl.carrot_index}`;
                 const slotRect = preRects.slots[slotKey] || postRects.slots[slotKey];
-                animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
-                pulseElement(discardEl, 'card-land', 340);
+                animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${cardVisualClasses(entry.card)}`);
+                pulseElement(discardEl, 'card-land', 300);
             } else if (entry.type === 'match_miss' && hl) {
                 const slotKey = `${hl.player_id}:${hl.carrot_index}`;
                 const slotRect = preRects.slots[slotKey] || postRects.slots[slotKey];
                 const slotEl = document.querySelector(`.card[data-player-id="${hl.player_id}"][data-carrot-index="${hl.carrot_index}"]`);
                 if (entry.card && slotRect) {
-                    animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${escapeHtml(entry.card.suit)}`);
-                    pulseElement(discardEl, 'card-land', 340);
+                    animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${cardVisualClasses(entry.card)}`);
+                    pulseElement(discardEl, 'card-land', 300);
                 }
                 pulseElement(slotEl, 'card-shake', 460);
-                const toRect = postRects.slots[slotKey] || postRects.opponents[hl.player_id] || slotEl?.getBoundingClientRect?.();
-                animateCardFlight(deckRect, toRect, '', 'card-back');
+                const toRect1 = postRects.slots[slotKey] || postRects.opponents[hl.player_id] || slotEl?.getBoundingClientRect?.();
+                const allPostKeys = Object.keys(postRects.slots).filter(k => k.startsWith(`${hl.player_id}:`));
+                const lastSlotKey = allPostKeys.sort((a, b) => Number(a.split(':')[1]) - Number(b.split(':')[1])).pop();
+                const toRect2 = (lastSlotKey && lastSlotKey !== slotKey) ? postRects.slots[lastSlotKey] : toRect1;
+                animateCardFlight(deckRect, toRect1, '', 'card-back');
+                if (toRect2) animateCardFlight(deckRect, toRect2, '', 'card-back');
             }
-        }, idx * 220);
+        }, idx * 180);
     });
 }
 
+// ---------------------------------------------------------------------------
+// Gameplay Actions (guarded by actionInFlight)
+// ---------------------------------------------------------------------------
 async function acknowledgePeek() {
     const myPlayer = gameState?.players?.find(p => p.id === playerId);
     const hasServerPeeks = myPlayer?.carrots?.some(c => c.peeking);
@@ -2000,26 +2736,34 @@ async function acknowledgePeek() {
         clearTempPeek(true);
         return;
     }
-    try {
-        clearTempPeek(false);
-        await apiCall('/acknowledge-peek/', 'POST', { player_id: playerId });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            clearTempPeek(false);
+            await apiCall('/acknowledge-peek/', 'POST', { player_id: playerId });
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function drawFromDeck() {
     if (!gameState || gameState.current_player_id !== playerId || gameState.turn_phase !== 'draw') {
         return;
     }
-    clearTempPeek(false);
-    try {
-        await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'deck' });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        clearTempPeek(false);
+        try {
+            const res = await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'deck' });
+            if (res?.card && isRedKing(res.card)) {
+                SoundFX.redKing();
+                showToast('★ Red King (-1 pt)! Swap it in to lower your score.', 'success');
+            }
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function drawFromDiscard() {
@@ -2027,28 +2771,38 @@ async function drawFromDiscard() {
         return;
     }
     if (!gameState.discard_pile) return;
-    clearTempPeek(false);
-    try {
-        await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'discard' });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        clearTempPeek(false);
+        try {
+            const res = await apiCall('/draw-card/', 'POST', { player_id: playerId, source: 'discard' });
+            if (res?.card && isRedKing(res.card)) {
+                SoundFX.redKing();
+            }
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function discardCard() {
     if (!gameState || gameState.current_player_id !== playerId || gameState.turn_phase !== 'action') {
         return;
     }
-    try {
-        await apiCall('/discard-card/', 'POST', { player_id: playerId, hand_card_index: 0 });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/discard-card/', 'POST', { player_id: playerId, hand_card_index: 0 });
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 function toggleSnapMode() {
+    const now = Date.now();
+    if (now - lastToggleSnapMs < 180) return;
+    lastToggleSnapMs = now;
     if (!gameState?.match_open) return;
     const myPlayer = gameState.players.find(p => p.id === playerId);
     if (!myPlayer || myPlayer.is_spectator || (myPlayer.active_carrot_count || 0) <= 0) return;
@@ -2058,6 +2812,9 @@ function toggleSnapMode() {
 }
 
 function handleBoardSwapClick(targetPlayerId, carrotIndex) {
+    const targetPlayer = gameState?.players?.find(pl => pl.id === targetPlayerId);
+    if (!targetPlayer || targetPlayer.carrots?.[carrotIndex]?.empty) return;
+
     const existingIdx = swapSelections.findIndex(
         s => s.playerId === targetPlayerId && s.carrotIndex === carrotIndex
     );
@@ -2068,10 +2825,9 @@ function handleBoardSwapClick(targetPlayerId, carrotIndex) {
         return;
     }
 
-    const p = gameState.players.find(pl => pl.id === targetPlayerId);
     swapSelections.push({
         playerId: targetPlayerId,
-        playerName: p ? p.name : `Player ${targetPlayerId}`,
+        playerName: targetPlayer.name || `Player ${targetPlayerId}`,
         carrotIndex,
     });
 
@@ -2085,6 +2841,9 @@ function handleBoardSwapClick(targetPlayerId, carrotIndex) {
 
 async function handleMyCarrotClick(carrotIndex) {
     if (!gameState) return;
+    const myPlayer = gameState.players.find(p => p.id === playerId);
+    if (!myPlayer || myPlayer.carrots?.[carrotIndex]?.empty) return;
+
     if (snapMode && gameState.match_open) {
         await executeMatch(carrotIndex);
         return;
@@ -2093,21 +2852,23 @@ async function handleMyCarrotClick(carrotIndex) {
     if (gameState.current_player_id !== playerId) return;
 
     if (gameState.turn_phase === 'action') {
-        const myPlayer = gameState.players.find(p => p.id === playerId);
         const placedCard = myPlayer?.hand?.[0] || null;
-        try {
-            await apiCall('/replace-carrot/', 'POST', {
-                player_id: playerId,
-                hand_card_index: 0,
-                carrot_index: carrotIndex,
-            });
-            if (placedCard) {
-                playerSeenSlots[carrotIndex] = placedCard;
+        await withActionLock(async () => {
+            try {
+                await apiCall('/replace-carrot/', 'POST', {
+                    player_id: playerId,
+                    hand_card_index: 0,
+                    carrot_index: carrotIndex,
+                });
+                if (placedCard) {
+                    playerSeenSlots[carrotIndex] = placedCard;
+                    saveSeenSlots();
+                }
+                await refreshGameState(true);
+            } catch (error) {
+                showToast(error.message, 'error');
             }
-            await refreshGameState(true);
-        } catch (error) {
-            showToast(error.message, 'error');
-        }
+        });
         return;
     }
 
@@ -2122,6 +2883,8 @@ async function handleMyCarrotClick(carrotIndex) {
 
 async function handleOpponentCarrotClick(targetPlayerId, carrotIndex) {
     if (!gameState || snapMode) return;
+    const targetPlayer = gameState.players.find(p => p.id === targetPlayerId);
+    if (!targetPlayer || targetPlayer.carrots?.[carrotIndex]?.empty) return;
     if (gameState.current_player_id !== playerId || gameState.turn_phase !== 'power') return;
 
     if (gameState.pending_power === '8') {
@@ -2132,68 +2895,97 @@ async function handleOpponentCarrotClick(targetPlayerId, carrotIndex) {
 }
 
 async function executeMatch(carrotIndex) {
-    snapMode = false;
-    try {
-        const result = await apiCall('/try-match/', 'POST', {
-            player_id: playerId,
-            carrot_index: carrotIndex,
-        });
-        const cardText = result.revealed_card
-            ? `${result.revealed_card.value}${getSuitSymbol(result.revealed_card.suit)}`
-            : 'card';
-        if (result.matched) {
-            stopAiTimer();
-            const stats = loadCareerStats();
-            stats.snapHits += 1;
-            saveCareerStats(stats);
-            delete playerSeenSlots[carrotIndex];
-            showToast(`⚡ Matched ${cardText}! Shed carrot #${carrotIndex + 1} — keep snapping if you have another!`, 'success');
-        } else {
-            const stats = loadCareerStats();
-            stats.snapMisses += 1;
-            saveCareerStats(stats);
-            delete playerSeenSlots[carrotIndex];
-            showToast(`❌ Flipped ${cardText} — didn't match! Discarded + ${result.penalties_added} penalty carrot(s). Snapping closed.`, 'error');
+    await withActionLock(async () => {
+        try {
+            const result = await apiCall('/try-match/', 'POST', {
+                player_id: playerId,
+                carrot_index: carrotIndex,
+            });
+            const cardText = result.revealed_card
+                ? `${result.revealed_card.value}${getSuitSymbol(result.revealed_card.suit)}`
+                : 'card';
+            if (result.matched) {
+                stopAiTimer();
+                const stats = loadCareerStats();
+                stats.snapHits += 1;
+                saveCareerStats(stats);
+                delete playerSeenSlots[carrotIndex];
+                saveSeenSlots();
+                showToast(`⚡ Matched ${cardText}! Shed #${carrotIndex + 1} — keep snapping if you have another!`, 'success');
+                await refreshGameState(true);
+                const me = gameState?.players?.find(p => p.id === playerId);
+                if (gameState?.match_open && (me?.active_carrot_count || 0) > 0) {
+                    snapMode = true;
+                    lastBoardRenderKey = '';
+                    updateUI();
+                } else {
+                    snapMode = false;
+                }
+            } else {
+                snapMode = false;
+                const stats = loadCareerStats();
+                stats.snapMisses += 1;
+                saveCareerStats(stats);
+                delete playerSeenSlots[carrotIndex];
+                saveSeenSlots();
+                if (result.revealed_card) {
+                    setTempPeek(playerId, carrotIndex, result.revealed_card, 'MISS', true, 1600);
+                }
+                const penText = result.penalties_added > 0
+                    ? `Discarded + ${result.penalties_added} penalty carrot(s).`
+                    : 'Deck empty — card returned face-down.';
+                showToast(`❌ Flipped ${cardText} — didn't match! ${penText} Snapping closed.`, 'error');
+                await refreshGameState(true);
+            }
+        } catch (error) {
+            snapMode = false;
+            showToast(error.message, 'error');
+            await refreshGameState(true);
         }
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-        await refreshGameState(true);
-    }
+    });
 }
 
 async function usePowerSeven(carrotIndex) {
-    try {
-        const result = await apiCall('/use-power/', 'POST', {
-            player_id: playerId,
-            power: '7',
-            target_carrot_index: carrotIndex,
-        });
-        if (result.carrot) {
-            playerSeenSlots[carrotIndex] = result.carrot;
-            setTempPeek(playerId, carrotIndex, result.carrot, 'PEEK', false);
+    await withActionLock(async () => {
+        try {
+            const result = await apiCall('/use-power/', 'POST', {
+                player_id: playerId,
+                power: '7',
+                target_carrot_index: carrotIndex,
+            });
+            if (result.carrot) {
+                playerSeenSlots[carrotIndex] = result.carrot;
+                saveSeenSlots();
+                setTempPeek(playerId, carrotIndex, result.carrot, 'PEEK', false, 6500);
+                if (isRedKing(result.carrot)) SoundFX.redKing();
+                showToast(`👁️ Your #${carrotIndex + 1} is ${result.carrot.value}${getSuitSymbol(result.carrot.suit)} (${cardPointValue(result.carrot)} pts)`, 'info');
+            }
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
         }
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    });
 }
 
 async function usePowerEight(targetPlayerId, carrotIndex) {
-    try {
-        const result = await apiCall('/use-power/', 'POST', {
-            player_id: playerId,
-            power: '8',
-            target_player_id: targetPlayerId,
-            target_carrot_index: carrotIndex,
-        });
-        if (result.carrot) {
-            setTempPeek(targetPlayerId, carrotIndex, result.carrot, 'PEEK', false);
+    await withActionLock(async () => {
+        try {
+            const target = gameState?.players?.find(p => p.id === targetPlayerId);
+            const result = await apiCall('/use-power/', 'POST', {
+                player_id: playerId,
+                power: '8',
+                target_player_id: targetPlayerId,
+                target_carrot_index: carrotIndex,
+            });
+            if (result.carrot) {
+                setTempPeek(targetPlayerId, carrotIndex, result.carrot, 'PEEK', false, 6500);
+                showToast(`👁️ ${target?.name || 'Opponent'}'s #${carrotIndex + 1} is ${result.carrot.value}${getSuitSymbol(result.carrot.suit)} (${cardPointValue(result.carrot)} pts)`, 'info');
+            }
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
         }
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    });
 }
 
 function resetSwapSelection() {
@@ -2208,56 +3000,84 @@ async function executePowerNine() {
     swapSelections = [];
     lastBoardRenderKey = '';
 
-    try {
-        await apiCall('/use-power/', 'POST', {
-            player_id: playerId,
-            power: '9',
-            carrot1_player_id: first.playerId,
-            carrot1_index: first.carrotIndex,
-            carrot2_player_id: second.playerId,
-            carrot2_index: second.carrotIndex,
-        });
-        showToast(`Swapped ${first.playerName} #${first.carrotIndex + 1} ↔ ${second.playerName} #${second.carrotIndex + 1}`, 'success');
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-        await refreshGameState(true);
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/use-power/', 'POST', {
+                player_id: playerId,
+                power: '9',
+                carrot1_player_id: first.playerId,
+                carrot1_index: first.carrotIndex,
+                carrot2_player_id: second.playerId,
+                carrot2_index: second.carrotIndex,
+            });
+            showToast(`Swapped ${first.playerName} #${first.carrotIndex + 1} ↔ ${second.playerName} #${second.carrotIndex + 1}`, 'success');
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+            await refreshGameState(true);
+        }
+    });
 }
 
 async function skipPower() {
     swapSelections = [];
     lastBoardRenderKey = '';
-    try {
-        await apiCall('/skip-power/', 'POST', { player_id: playerId });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/skip-power/', 'POST', { player_id: playerId });
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function endTurn() {
     clearTempPeek(false);
-    try {
-        await apiCall('/end-turn/', 'POST', { player_id: playerId });
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
-    }
+    await withActionLock(async () => {
+        try {
+            await apiCall('/end-turn/', 'POST', { player_id: playerId });
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
 }
 
 async function claimCooked() {
     clearTempPeek(false);
-    try {
-        await apiCall('/claim-cooked/', 'POST', { player_id: playerId });
-        const stats = loadCareerStats();
-        stats.cookedCalls += 1;
-        saveCareerStats(stats);
-        showToast('🔥 You claimed Cooked! Everyone (including you) gets one final turn.', 'info');
-        await refreshGameState(true);
-    } catch (error) {
-        showToast(error.message, 'error');
+    await withActionLock(async () => {
+        try {
+            await apiCall('/claim-cooked/', 'POST', { player_id: playerId });
+            const stats = loadCareerStats();
+            stats.cookedCalls += 1;
+            saveCareerStats(stats);
+            showToast('🔥 You claimed Cooked! Everyone (including you) gets one final turn.', 'info');
+            await refreshGameState(true);
+        } catch (error) {
+            showToast(error.message, 'error');
+        }
+    });
+}
+
+function shareRoundRecap() {
+    if (!lastGameOverScores) return;
+    const r = lastGameOverScores;
+    const title = r.match_over
+        ? `🥕 Carrots Match Complete (Round ${r.round_number || 1})`
+        : `🥕 Carrots Round ${r.round_number || 1}`;
+    const lines = [title];
+    for (const s of r.scores) {
+        const crown = r.match_over && s.is_match_winner ? '👑 ' : (s.is_winner ? '🏆 ' : '• ');
+        const rks = (s.carrots || []).filter(c => isRedKing(c.card)).length;
+        const rkTxt = rks > 0 ? ` ★${rks}RK` : '';
+        const totTxt = (r.target_score || 0) > 0 ? ` (Total: ${s.total_score})` : '';
+        lines.push(`${crown}${s.name}: ${s.score} pt${Math.abs(s.score) === 1 ? '' : 's'}${totTxt}${rkTxt}`);
     }
+    const text = lines.join('\n');
+    navigator.clipboard?.writeText(text)
+        .then(() => showToast('Round recap copied to clipboard!', 'success'))
+        .catch(() => showToast('Could not copy recap.', 'error'));
 }
 
 async function showGameOver() {
@@ -2265,45 +3085,62 @@ async function showGameOver() {
     stopReactiveAiTimer();
     stopTurnTimer();
     clearTempPeek(false);
+    clearSavedSeenSlots();
     try {
         const result = await apiCall(`/scores/${roomCode}/`);
+        lastGameOverScores = result;
         const winners = result.scores.filter(s => s.is_winner);
         const titleEl = document.getElementById('gameover-title');
         const subEl = document.getElementById('gameover-subtitle');
         const matchBanner = document.getElementById('match-banner');
         const historyEl = document.getElementById('round-history');
+        const finalPlaysBox = document.getElementById('gameover-final-plays');
+        const finalPlaysList = document.getElementById('gameover-final-plays-list');
 
-        const roundKey = `${roomCode}:${result.round_number || 1}`;
+        const roundKey = `${roomCode}:${result.round_number || 1}:${(result.round_history || []).length}`;
         const myEntry = result.scores.find(s => s.player_id === playerId);
-        if (myEntry && recordedRoundKey !== roundKey) {
-            recordedRoundKey = roundKey;
+        if (myEntry && lastShownGameOverRoundKey !== roundKey) {
+            lastShownGameOverRoundKey = roundKey;
             const stats = loadCareerStats();
-            stats.roundsPlayed += 1;
-            if (myEntry.is_winner) stats.roundsWon += 1;
-            if (stats.bestScore === null || myEntry.score < stats.bestScore) {
-                stats.bestScore = myEntry.score;
+            if (!stats.recordedRoundKeys.includes(roundKey)) {
+                stats.recordedRoundKeys = [...stats.recordedRoundKeys, roundKey].slice(-80);
+                stats.roundsPlayed += 1;
+                stats.totalScoreSum += myEntry.score;
+                if (myEntry.is_winner) {
+                    stats.roundsWon += 1;
+                    stats.currentStreak += 1;
+                    if (stats.currentStreak > stats.bestStreak) {
+                        stats.bestStreak = stats.currentStreak;
+                    }
+                } else {
+                    stats.currentStreak = 0;
+                }
+                if (stats.bestScore === null || myEntry.score < stats.bestScore) {
+                    stats.bestScore = myEntry.score;
+                }
+                const redKings = (myEntry.carrots || []).filter(c => isRedKing(c.card)).length;
+                stats.redKings += redKings;
+                saveCareerStats(stats);
             }
-            const redKings = (myEntry.carrots || []).filter(
-                c => c.card && c.card.value === 'K' && (c.card.suit === 'hearts' || c.card.suit === 'diamonds')
-            ).length;
-            stats.redKings += redKings;
-            saveCareerStats(stats);
         }
 
-        const didWin = winners.some(w => w.player_id === playerId)
-            || (result.match_over && result.match_winner_ids?.includes(playerId));
+        // Only celebrate match winners when match_over is true!
+        const didWin = result.match_over
+            ? Boolean(result.match_winner_ids?.includes(playerId))
+            : winners.some(w => w.player_id === playerId);
         if (didWin) {
             SoundFX.win();
             launchConfetti();
         }
 
+        const ptWord = (n) => `${n} point${Math.abs(n) === 1 ? '' : 's'}`;
         titleEl.textContent = result.match_over
             ? `Match Complete after Round ${result.round_number || 1}!`
             : `Round ${result.round_number || 1} Complete!`;
         if (winners.length === 1) {
-            subEl.textContent = `🏆 ${winners[0].name} wins the round with ${winners[0].score} points!`;
+            subEl.textContent = `🏆 ${winners[0].name} wins the round with ${ptWord(winners[0].score)}!`;
         } else if (winners.length > 1) {
-            subEl.textContent = `🏆 Tie between ${winners.map(w => w.name).join(' & ')} (${winners[0].score} pts)!`;
+            subEl.textContent = `🏆 Tie between ${winners.map(w => w.name).join(' & ')} (${ptWord(winners[0].score)})!`;
         } else {
             subEl.textContent = '';
         }
@@ -2323,38 +3160,43 @@ async function showGameOver() {
         }
 
         const scoresList = document.getElementById('final-scores');
-        scoresList.innerHTML = result.scores.map(s => `
-            <div class="score-item ${s.is_winner ? 'winner' : ''}">
+        const showTotals = (result.target_score || 0) > 0 || (result.round_number || 1) > 1;
+        scoresList.innerHTML = result.scores.map(s => {
+            const isChamp = result.match_over && s.is_match_winner;
+            const itemClass = isChamp ? 'match-champion' : (s.is_winner ? 'winner' : '');
+            const leadIcon = isChamp ? '👑 ' : (s.is_winner ? '🏆 ' : '');
+            return `
+            <div class="score-item ${itemClass}">
                 <div class="score-item-top">
-                    <span>
-                        ${s.is_winner ? '🏆 ' : ''}${s.is_ai ? '🤖 ' : ''}${escapeHtml(s.name)}
-                        ${s.has_claimed_cooked ? ' 🔥' : ''}
-                        ${s.wins > 0 ? `<span class="badge" style="margin-left: 6px;">Wins: ${s.wins}</span>` : ''}
+                    <span style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
+                        <span>${leadIcon}${s.is_ai ? '🤖 ' : ''}${escapeHtml(s.name)}</span>
+                        ${s.has_claimed_cooked ? '<span class="cooked-chip">🔥 Called Cooked</span>' : ''}
+                        ${s.wins > 0 ? `<span class="badge">Wins: ${s.wins}</span>` : ''}
                     </span>
-                    <span>${s.score} pts${(result.target_score || 0) > 0 || (result.round_number || 1) > 1 ? ` <small style="color:var(--text-muted);font-weight:500;">(Total: ${s.total_score ?? s.score})</small>` : ''}</span>
+                    <span>${s.score} pt${Math.abs(s.score) === 1 ? '' : 's'}${showTotals ? ` <small style="color:var(--text-muted);font-weight:500;">(Total: ${s.total_score ?? s.score})</small>` : ''}</span>
                 </div>
                 ${s.carrots ? `
                     <div class="score-cards-row">
                         ${s.carrots.map(c => {
                             if (!c.card) {
-                                return `<div class="score-card-chip"><div class="card empty-slot">—</div><span class="score-pts">0</span></div>`;
+                                return `<div class="score-card-chip"><div class="card empty-slot">Snapped</div><span class="score-pts">0 pts</span></div>`;
                             }
-                            const isRedKing = c.card.value === 'K' && (c.card.suit === 'hearts' || c.card.suit === 'diamonds');
+                            const rk = isRedKing(c.card);
                             return `
                                 <div class="score-card-chip">
-                                    <div class="card face-up ${escapeHtml(c.card.suit)}">${renderCardInner(c.card)}</div>
-                                    <span class="score-pts ${isRedKing ? 'red-king' : ''}">${c.points} pt${Math.abs(c.points) === 1 ? '' : 's'}</span>
+                                    <div class="card face-up ${cardVisualClasses(c.card)}">${renderCardInner(c.card)}</div>
+                                    <span class="score-pts ${rk ? 'red-king' : ''}">${rk ? '★ -1 pt' : `${c.points} pt${Math.abs(c.points) === 1 ? '' : 's'}`}</span>
                                 </div>
                             `;
                         }).join('')}
                     </div>
                 ` : ''}
-            </div>
-        `).join('');
+            </div>`;
+        }).join('');
 
         if (historyEl) {
             const history = result.round_history || [];
-            if (history.length > 0) {
+            if ((result.target_score || 0) > 0 || history.length > 1) {
                 historyEl.style.display = 'block';
                 historyEl.innerHTML = `
                     <div class="round-history-title">Round History</div>
@@ -2373,69 +3215,107 @@ async function showGameOver() {
             }
         }
 
-        const playAgainBtn = document.getElementById('play-again-btn');
-        const waitMsg = document.getElementById('play-again-wait-msg');
-        if (playAgainBtn && waitMsg) {
-            playAgainBtn.style.display = isHost ? 'inline-flex' : 'none';
-            playAgainBtn.textContent = result.match_over ? 'Start New Match' : 'Play Next Round';
-            waitMsg.style.display = isHost ? 'none' : 'block';
+        if (finalPlaysBox && finalPlaysList) {
+            const tail = (gameState?.action_log || []).slice(-5).reverse();
+            if (tail.length) {
+                finalPlaysBox.style.display = 'block';
+                finalPlaysList.innerHTML = tail.map(e => `<li>${escapeHtml(e.message)}</li>`).join('');
+            } else {
+                finalPlaysBox.style.display = 'none';
+            }
         }
 
+        syncGameOverHostControls(Boolean(result.match_over));
         showScreen('gameover-screen');
     } catch (error) {
         console.error('Error loading scores:', error);
     }
 }
 
-function backToLobby() {
+function backToLobby(clearUrl = false) {
     stopPolling();
     stopAiTimer();
     stopReactiveAiTimer();
     stopTurnTimer();
     aiStepInFlight = false;
+    actionInFlight = false;
     clearTempPeek(false);
     clearSession();
+    clearSavedSeenSlots();
     playerId = null;
     playerToken = null;
     roomCode = null;
     isHost = false;
+    lastKnownIsHost = false;
     gameState = null;
-    currentEtag = null;
-    timedOutTurnKey = null;
-    snapMode = false;
-    swapSelections = [];
-    lastSeenLogId = 0;
-    lastSeenMemoryLogId = 0;
-    lastSoundLogId = 0;
-    lastAnimatedLogId = 0;
-    lastReactionId = 0;
-    playerSeenSlots = {};
-    recordedRoundKey = null;
-    lastBoardRenderKey = '';
+    lastGameOverScores = null;
+    resetLocalRoundTracking();
     lastTurnPlayerId = null;
-    const qrImg = document.getElementById('room-qr-img');
-    if (qrImg) {
-        qrImg.removeAttribute('src');
-        qrImg.dataset.code = '';
-        qrImg.classList.remove('loaded');
+
+    ['room-qr-img', 'invite-modal-qr-img'].forEach(id => {
+        const qrImg = document.getElementById(id);
+        if (qrImg) {
+            qrImg.removeAttribute('src');
+            qrImg.dataset.code = '';
+            qrImg.classList.remove('loaded');
+        }
+    });
+    if (clearUrl) {
+        exitInviteMode();
+        document.getElementById('invite-existing-note')?.remove?.();
     }
     syncPreferenceButtons();
-
     showScreen('lobby-screen');
 }
 
-function openRulesModal() {
-    document.getElementById('rules-modal').style.display = 'flex';
-}
-
-function closeRulesModal() {
-    document.getElementById('rules-modal').style.display = 'none';
+// ---------------------------------------------------------------------------
+// Keyboard Navigation & Focus Trap
+// ---------------------------------------------------------------------------
+function moveCardFocusByArrow(dir) {
+    const cards = Array.from(document.querySelectorAll('#opponents-area .card.interactive, #my-carrots .card.interactive'));
+    if (!cards.length) return;
+    const idx = cards.indexOf(document.activeElement);
+    if (idx === -1) {
+        cards[0].focus();
+        return;
+    }
+    const delta = (dir === 'ArrowRight' || dir === 'ArrowDown') ? 1 : -1;
+    cards[(idx + delta + cards.length) % cards.length].focus();
 }
 
 function handleGlobalKeydown(e) {
+    // Modal Escape + Tab focus trap
+    if (isAnyModalOpen()) {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            if (activeModalId) closeModal(activeModalId);
+            else {
+                closeRulesModal();
+                closeStatsModal();
+                closeInviteModal();
+                closeConfirmModal();
+            }
+            return;
+        }
+        if (e.key === 'Tab' && activeModalId) {
+            const modal = document.getElementById(activeModalId);
+            const focusables = getFocusableElements(modal);
+            if (!focusables.length) return;
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && (document.activeElement === first || document.activeElement === modal?.querySelector('h3'))) {
+                e.preventDefault();
+                last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+                e.preventDefault();
+                first.focus();
+            }
+        }
+        return;
+    }
+
     if (e.key === 'Escape') {
-        closeRulesModal();
-        closeStatsModal();
+        closeMobileMenu();
         if (snapMode) {
             snapMode = false;
             lastBoardRenderKey = '';
@@ -2458,9 +3338,35 @@ function handleGlobalKeydown(e) {
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
+    const k = e.key.toLowerCase();
     if (e.key === '?') {
         e.preventDefault();
         openRulesModal();
+        return;
+    }
+    if (k === 'm') {
+        e.preventDefault();
+        toggleSound();
+        return;
+    }
+    if (k === 't') {
+        e.preventDefault();
+        openStatsModal();
+        return;
+    }
+    if (k === 'v') {
+        const speedBtn = document.getElementById('bot-speed-btn');
+        if (speedBtn && speedBtn.style.display !== 'none') {
+            e.preventDefault();
+            cycleBotSpeed();
+            return;
+        }
+    }
+
+    // Enter / N on Game Over triggers Play Next Round / Play Again for host
+    if (gameState?.state === 'finished' && isHost && (k === 'n' || (e.key === 'Enter' && !['BUTTON', 'SUMMARY', 'A'].includes(tag)))) {
+        e.preventDefault();
+        playAgain();
         return;
     }
 
@@ -2468,9 +3374,23 @@ function handleGlobalKeydown(e) {
     const myPlayer = gameState.players.find(p => p.id === playerId);
     if (!myPlayer || myPlayer.is_spectator) return;
 
-    const k = e.key.toLowerCase();
     const isMyTurn = gameState.current_player_id === playerId;
     const phase = gameState.turn_phase;
+
+    if (k === 'h') {
+        const hasServerPeeks = myPlayer.carrots?.some(c => c.peeking);
+        if (hasServerPeeks || localTempPeek) {
+            e.preventDefault();
+            acknowledgePeek();
+            return;
+        }
+    }
+
+    if (isMyTurn && phase === 'power' && !snapMode && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+        e.preventDefault();
+        moveCardFocusByArrow(e.key);
+        return;
+    }
 
     if (k === 'd' && isMyTurn && phase === 'draw') {
         e.preventDefault();
@@ -2493,9 +3413,9 @@ function handleGlobalKeydown(e) {
     } else if (k === 'c' && isMyTurn && phase === 'end_turn' && !gameState.cooked_by_id) {
         e.preventDefault();
         claimCooked();
-    } else if (/^[1-8]$/.test(k)) {
-        const idx = Number(k) - 1;
-        if (idx < (myPlayer.carrots?.length || 0)) {
+    } else if (/^[0-9]$/.test(k)) {
+        const idx = k === '0' ? 9 : Number(k) - 1;
+        if (idx < (myPlayer.carrots?.length || 0) && !myPlayer.carrots[idx]?.empty) {
             e.preventDefault();
             handleMyCarrotClick(idx);
         }
@@ -2513,15 +3433,29 @@ document.addEventListener('DOMContentLoaded', () => {
         nameInput.value = savedName;
     }
 
+    // Sanitize room code input so pasted leading spaces never truncate valid chars
+    codeInput?.addEventListener('input', () => {
+        const cleaned = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+        if (codeInput.value !== cleaned) codeInput.value = cleaned;
+    });
+
     nameInput?.addEventListener('keydown', e => {
         if (e.key === 'Enter') {
-            if (codeInput?.value.trim()) joinRoom();
-            else if (activeLobbyTab === 'solo') createSoloGame();
+            if (activeLobbyTab === 'solo') createSoloGame();
+            else if (codeInput?.value.trim()) joinRoom();
             else createRoom();
         }
     });
     codeInput?.addEventListener('keydown', e => {
         if (e.key === 'Enter') joinRoom();
+    });
+
+    document.addEventListener('click', e => {
+        const actions = document.getElementById('top-bar-actions');
+        const menuBtn = document.getElementById('mobile-menu-btn');
+        if (actions?.classList.contains('open') && !actions.contains(e.target) && !menuBtn?.contains(e.target)) {
+            closeMobileMenu();
+        }
     });
 
     document.addEventListener('keydown', handleGlobalKeydown);

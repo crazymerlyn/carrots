@@ -100,7 +100,11 @@ def index(request):
         'invite_room_code': invite_room_code,
         'og_title': og_title,
         'og_description': og_description,
-        'canonical_url': request.build_absolute_uri('/'),
+        'canonical_url': (
+            request.build_absolute_uri(f'/?room={invite_room_code}')
+            if invite_room_code
+            else request.build_absolute_uri('/')
+        ),
         'og_image_url': request.build_absolute_uri(staticfiles_storage.url('img/og-preview.png')),
         'debug': settings.DEBUG,
     }
@@ -366,6 +370,9 @@ def ai_step(request):
         if err_resp:
             return err_resp
 
+        if player.is_spectator:
+            return json_error("Spectators cannot advance AI turns", status=403)
+
         if mode == 'reactive_snap':
             result = ai_player.execute_reactive_ai_snap(player.room)
         elif mode == 'turn':
@@ -578,6 +585,8 @@ def react_view(request):
         return json_error("Invalid JSON")
 
     emoji = str(data.get('emoji', '')).strip()
+    if emoji not in game_logic.ALLOWED_REACTIONS:
+        return json_error("Invalid reaction")
 
     with transaction.atomic():
         player, err_resp = _get_authenticated_player(request, data, lock_room=True)
@@ -676,6 +685,26 @@ def play_again(request):
 
 
 @csrf_exempt
+@require_http_methods(["POST"])
+def return_to_waiting_view(request):
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return json_error("Invalid JSON")
+
+    with transaction.atomic():
+        player, err_resp = _get_authenticated_player(request, data, lock_room=True)
+        if err_resp:
+            return err_resp
+
+        ok, error = game_logic.return_to_waiting_room(player)
+        if not ok:
+            return json_error(error)
+
+    return JsonResponse({'status': 'waiting'})
+
+
+@csrf_exempt
 @require_http_methods(["GET"])
 def game_state(request, room_code):
     room_code = room_code.upper()
@@ -689,18 +718,19 @@ def game_state(request, room_code):
     raw_player_id = request.GET.get('player_id')
     if raw_player_id is not None:
         parsed_id = _parse_int(raw_player_id)
-        if parsed_id is not None:
-            try:
-                viewer = Player.objects.get(id=parsed_id, room=room)
-            except Player.DoesNotExist:
-                return json_error("Player not found", status=404)
-            if viewer.is_ai:
-                return json_error("Seat has been taken over by AI", status=403)
-            if viewer.token:
-                provided = _get_provided_token(request) or ''
-                if not secrets.compare_digest(viewer.token, provided):
-                    return json_error("Invalid player token", status=403)
-            authed_player_id = viewer.id
+        if parsed_id is None:
+            return json_error("Invalid player ID", status=400)
+        try:
+            viewer = Player.objects.get(id=parsed_id, room=room)
+        except Player.DoesNotExist:
+            return json_error("Player not found", status=404)
+        if viewer.is_ai:
+            return json_error("Seat has been taken over by AI", status=403)
+        if viewer.token:
+            provided = _get_provided_token(request) or ''
+            if not secrets.compare_digest(viewer.token, provided):
+                return json_error("Invalid player token", status=403)
+        authed_player_id = viewer.id
 
     etag = f'W/"r{room.id}-v{room.state_version}-p{authed_player_id or 0}"'
     inm = request.headers.get('If-None-Match', '')

@@ -5,19 +5,19 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Carrots - Card Game</title>
-    <meta name="description" content="{{ og_description|default:'Memory, bluffing & quick snaps for 2–8 players. Play Solo vs AI or challenge friends!' }}">
+    <meta name="description" content="{{ og_description|default:'Lowest-score memory, bluffing & quick snaps for 2–8 players. Play Solo vs AI or challenge friends!' }}">
     <meta name="theme-color" content="#102a1d">
     <link rel="icon" href="{% static 'favicon.svg' %}" type="image/svg+xml">
     <link rel="apple-touch-icon" href="{% static 'img/icon-192.png' %}">
     <link rel="manifest" href="{% static 'manifest.json' %}">
     <meta property="og:type" content="website">
     <meta property="og:title" content="{{ og_title|default:'Carrots — Memory & Quick-Snap Card Game' }}">
-    <meta property="og:description" content="{{ og_description|default:'Memory, bluffing & quick snaps for 2–8 players.' }}">
+    <meta property="og:description" content="{{ og_description|default:'Lowest-score memory, bluffing & quick snaps for 2–8 players.' }}">
     <meta property="og:image" content="{{ og_image_url }}">
     <meta property="og:url" content="{{ canonical_url }}">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="{{ og_title|default:'Carrots — Memory & Quick-Snap Card Game' }}">
-    <meta name="twitter:description" content="{{ og_description|default:'Memory, bluffing & quick snaps for 2–8 players.' }}">
+    <meta name="twitter:description" content="{{ og_description|default:'Lowest-score memory, bluffing & quick snaps for 2–8 players.' }}">
     <meta name="twitter:image" content="{{ og_image_url }}">
     <link rel="stylesheet" href="{% static 'css/style.css' %}">
 </head>
@@ -28,289 +28,339 @@
     <div id="app">
         <header class="top-bar">
             <div class="brand">
-                <span class="brand-icon" aria-hidden="true">🥕</span>
+                <span class="brand-icon" aria-hidden="true">
+                    <svg viewBox="0 0 32 32" width="24" height="24" focusable="false" aria-hidden="true">
+                        <path d="M16 9c-2-4-5-6-7-5 2 2 3 4 4 6-2-2-4-3-6-2 2 2 4 3 6 4-1-1-1-1 0 0 1-3 2-5 3-3 1-2 2 0 3 3 2-1 4-2 6-4-2-1-4 0-6 2 1-2 2-4 4-6-2-1-5 1-7 5z" fill="#66bb6a"/>
+                        <path d="M11 11c0-1 2.2-2 5-2s5 1 5 2l-4 17c-.2.8-1.8.8-2 0L11 11z" fill="#ff8a3d"/>
+                        <path d="M13 15h4M14 19h4M14.5 23h2.5" stroke="#e65100" stroke-width="1.4" stroke-linecap="round"/>
+                    </svg>
+                </span>
                 <span class="brand-name">Carrots</span>
             </div>
-            <div class="top-bar-actions">
-                <button type="button" id="sound-toggle-btn" onclick="toggleSound()" class="btn ghost small" title="Toggle sound effects">🔊 Sound</button>
-                <button type="button" id="deck-color-btn" onclick="toggleFourColorDeck()" class="btn ghost small" title="Toggle 4-color deck">2-Color</button>
-                <button type="button" id="coach-toggle-btn" onclick="toggleCoachMode()" class="btn ghost small" title="Toggle Coach Hints">💡 Coach</button>
-                <button type="button" id="bot-speed-btn" onclick="cycleBotSpeed()" class="btn ghost small" style="display: none;" title="Cycle AI speed">AI: Normal</button>
-                <button type="button" id="stats-btn" onclick="openStatsModal()" class="btn ghost small" title="View career stats">📊 Stats</button>
-                <button type="button" onclick="openRulesModal()" class="btn ghost small">? Rules</button>
+            <button type="button" id="mobile-menu-btn" class="btn ghost small mobile-menu-btn" onclick="toggleMobileMenu()" aria-expanded="false" aria-controls="top-bar-actions" aria-label="Open menu">
+                <span aria-hidden="true">☰</span> Menu
+            </button>
+            <div id="top-bar-actions" class="top-bar-actions">
+                <button type="button" id="sound-toggle-btn" onclick="toggleSound()" class="btn ghost small" title="Toggle sound effects (M)" aria-pressed="true"><span aria-hidden="true">🔊</span> Sound</button>
+                <button type="button" id="deck-color-btn" onclick="toggleFourColorDeck()" class="btn ghost small" title="Toggle 4-color suits" aria-pressed="false">Suits: 2-Color</button>
+                <button type="button" id="coach-toggle-btn" onclick="toggleCoachMode()" class="btn ghost small" title="Toggle Coach Hints" aria-pressed="false"><span aria-hidden="true">💡</span> Coach</button>
+                <button type="button" id="bot-speed-btn" onclick="cycleBotSpeed()" class="btn ghost small" style="display: none;" title="Cycle AI speed (V)">AI: Normal</button>
+                <button type="button" id="stats-btn" onclick="openStatsModal()" class="btn ghost small" title="View career stats (T)"><span aria-hidden="true">📊</span> Stats</button>
+                <button type="button" id="rules-btn" onclick="openRulesModal()" class="btn ghost small" title="Open rules (?)">? Rules</button>
                 <button type="button" id="leave-room-btn" onclick="leaveRoom()" class="btn ghost small" style="display: none;">Leave</button>
             </div>
         </header>
 
-        <!-- Lobby Screen -->
-        <section id="lobby-screen" class="screen active">
-            <div class="hero">
-                <h1>Carrots</h1>
-                <p class="subtitle">Memory, bluffing &amp; quick snaps for 2–8 players</p>
-            </div>
-
-            <div class="lobby-form card-panel">
-                <div id="invite-banner" class="invite-banner" style="display: none;">
-                    <span id="invite-banner-text">🥕 You're invited!</span>
-                    <button type="button" onclick="exitInviteMode()" class="btn ghost small">Switch to full lobby</button>
+        <main id="main-content">
+            <!-- Lobby Screen -->
+            <section id="lobby-screen" class="screen active">
+                <div class="hero">
+                    <h1>Carrots</h1>
+                    <p class="subtitle">Lowest-score memory &amp; quick-snap card game — shed high cards, chase Red Kings (♥/♦ = -1).</p>
                 </div>
 
-                <label class="field-label" for="player-name">Player Name</label>
-                <input type="text" id="player-name" placeholder="Enter your name" maxlength="20" autocomplete="off">
-
-                <div class="mode-tabs" id="lobby-mode-tabs" role="tablist">
-                    <button type="button" id="tab-solo" class="mode-tab active" onclick="switchLobbyTab('solo')">Solo vs AI</button>
-                    <button type="button" id="tab-multi" class="mode-tab" onclick="switchLobbyTab('multi')">Play with Friends</button>
-                </div>
-
-                <div id="panel-solo" class="mode-panel active">
-                    <div class="solo-option">
-                        <span class="field-label">AI Opponents</span>
-                        <div id="solo-bots-group" class="seg-group">
-                            <button type="button" class="seg-btn" data-bots="1" onclick="selectSoloBots(1)">1 Bot</button>
-                            <button type="button" class="seg-btn active" data-bots="2" onclick="selectSoloBots(2)">2 Bots</button>
-                            <button type="button" class="seg-btn" data-bots="3" onclick="selectSoloBots(3)">3 Bots</button>
+                <div class="lobby-layout">
+                    <div class="lobby-form card-panel">
+                        <div id="invite-banner" class="invite-banner" style="display: none;">
+                            <span id="invite-banner-text">You're invited!</span>
+                            <button type="button" onclick="exitInviteMode()" class="btn ghost small">Switch to full lobby</button>
                         </div>
-                    </div>
-                    <div class="solo-option">
-                        <span class="field-label">Difficulty</span>
-                        <div id="solo-diff-group" class="seg-group">
-                            <button type="button" class="seg-btn" data-diff="easy" onclick="selectSoloDifficulty('easy')">Easy</button>
-                            <button type="button" class="seg-btn active" data-diff="medium" onclick="selectSoloDifficulty('medium')">Medium</button>
-                            <button type="button" class="seg-btn" data-diff="hard" onclick="selectSoloDifficulty('hard')">Hard</button>
+
+                        <label class="field-label" for="player-name">Player Name</label>
+                        <input type="text" id="player-name" placeholder="Enter your name" maxlength="20" autocomplete="off">
+
+                        <div class="mode-tabs" id="lobby-mode-tabs" role="tablist" aria-label="Game mode">
+                            <button type="button" id="tab-solo" class="mode-tab active" role="tab" aria-selected="true" aria-controls="panel-solo" onclick="switchLobbyTab('solo')">Solo vs AI</button>
+                            <button type="button" id="tab-multi" class="mode-tab" role="tab" aria-selected="false" aria-controls="panel-multi" onclick="switchLobbyTab('multi')">Play with Friends</button>
                         </div>
-                    </div>
-                    <div class="solo-option">
-                        <span class="field-label">Starting Carrots</span>
-                        <div id="solo-carrots-group" class="seg-group cols-2">
-                            <button type="button" class="seg-btn active" data-carrots="4" onclick="selectSoloCarrots(4)">4 Carrots</button>
-                            <button type="button" class="seg-btn" data-carrots="6" onclick="selectSoloCarrots(6)">6 Carrots</button>
-                        </div>
-                    </div>
-                    <div class="solo-option">
-                        <span class="field-label">Match Mode</span>
-                        <div id="solo-target-group" class="seg-group">
-                            <button type="button" class="seg-btn active" data-target="0" onclick="selectSoloTarget(0)">Single Round</button>
-                            <button type="button" class="seg-btn" data-target="50" onclick="selectSoloTarget(50)">To 50 pts</button>
-                            <button type="button" class="seg-btn" data-target="100" onclick="selectSoloTarget(100)">To 100 pts</button>
-                        </div>
-                    </div>
-                    <button type="button" onclick="createSoloGame()" class="btn primary full-width">Play Solo vs AI</button>
-                </div>
 
-                <div id="panel-multi" class="mode-panel">
-                    <div class="button-group">
-                        <button type="button" id="create-room-btn" onclick="createRoom()" class="btn primary">Create New Room</button>
-                        <div class="divider" id="multi-divider"><span>or join an existing table</span></div>
-                        <div class="join-row">
-                            <input type="text" id="room-code-input" placeholder="ROOM CODE" maxlength="6" autocomplete="off" style="text-transform: uppercase;">
-                            <button type="button" id="join-room-btn" onclick="joinRoom()" class="btn secondary">Join</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="quick-rules card-panel">
-                <h3>How to Play</h3>
-                <ul>
-                    <li>Start with <strong>4 face-down carrots</strong>; memorize your bottom 2.</li>
-                    <li>On your turn, draw from the <strong>Deck</strong> or <strong>Discard</strong> and swap with one of your carrots (or discard a deck card).</li>
-                    <li>Discarding <strong>7</strong> peeks yours, <strong>8</strong> peeks an opponent's, and <strong>9</strong> blind-swaps any two carrots.</li>
-                    <li><strong>Snap Match:</strong> Anyone can chain matching-rank snaps onto a fresh discard until someone makes a mistake (which discards the card, adds 2 penalty carrots, and closes snapping).</li>
-                    <li>Call <strong>Cooked!</strong> at the end of your turn — everyone (including you) gets one final turn. Lowest score wins (Red Kings = <strong>-1</strong>).</li>
-                </ul>
-            </div>
-        </section>
-
-        <!-- Waiting Room Screen -->
-        <section id="waiting-screen" class="screen">
-            <div class="waiting-card card-panel">
-                <h2>Waiting Room</h2>
-                <div class="room-code-display">
-                    <div class="room-code-label">Room Code</div>
-                    <div class="room-code-value" id="room-code-display"></div>
-                    <div class="copy-actions">
-                        <button type="button" onclick="copyRoomCode()" class="btn ghost small">Copy Code</button>
-                        <button type="button" onclick="copyInviteLink()" class="btn ghost small">Copy Invite Link</button>
-                    </div>
-                    <div class="qr-box">
-                        <img id="room-qr-img" class="room-qr-img" alt="Scan QR code to join room">
-                        <span class="qr-caption">Scan to join on mobile</span>
-                    </div>
-                </div>
-
-                <div class="players-header">
-                    <span>Players at Table</span>
-                    <span id="player-count-badge" class="badge">0 / 8</span>
-                </div>
-                <div id="players-list" class="players-list"></div>
-
-                <div id="bot-controls" class="bot-controls" style="display: none;">
-                    <select id="bot-difficulty-select" class="bot-select" aria-label="Bot difficulty">
-                        <option value="easy">Easy AI</option>
-                        <option value="medium" selected>Medium AI</option>
-                        <option value="hard">Hard AI</option>
-                    </select>
-                    <button type="button" id="add-bot-btn" onclick="addBot()" class="btn ghost small">+ Add AI Bot</button>
-                </div>
-
-                <div id="room-settings-panel" class="room-settings-panel" style="display: none;">
-                    <div class="room-setting-row">
-                        <label for="setting-carrots">Carrots</label>
-                        <select id="setting-carrots" class="bot-select" onchange="updateRoomSettings()">
-                            <option value="4" selected>4 Carrots</option>
-                            <option value="6">6 Carrots</option>
-                        </select>
-                    </div>
-                    <div class="room-setting-row">
-                        <label for="setting-target">Match</label>
-                        <select id="setting-target" class="bot-select" onchange="updateRoomSettings()">
-                            <option value="0" selected>Single Round</option>
-                            <option value="50">To 50 pts</option>
-                            <option value="100">To 100 pts</option>
-                        </select>
-                    </div>
-                    <div class="room-setting-row">
-                        <label for="setting-timer">Turn Timer</label>
-                        <select id="setting-timer" class="bot-select" onchange="updateRoomSettings()">
-                            <option value="0" selected>Off</option>
-                            <option value="20">20 sec</option>
-                            <option value="30">30 sec</option>
-                            <option value="45">45 sec</option>
-                        </select>
-                    </div>
-                </div>
-                <div id="room-settings-summary" class="room-settings-summary" style="display: none;"></div>
-
-                <div class="waiting-actions">
-                    <button type="button" id="start-btn" onclick="startGame()" class="btn primary" style="display: none;">Start Game</button>
-                    <p id="waiting-msg" class="waiting-msg">Waiting for host to start the game...</p>
-                </div>
-            </div>
-        </section>
-
-        <!-- Game Screen -->
-        <section id="game-screen" class="screen">
-            <div class="game-header card-panel">
-                <div class="game-info">
-                    <button type="button" class="pill clickable" onclick="copyRoomCode()" title="Copy room code">
-                        Room <strong id="game-room-code"></strong>
-                    </button>
-                    <span class="pill">Round <strong id="round-number">1</strong></span>
-                    <span class="pill" id="match-target-pill" style="display: none;">Goal <strong id="match-target-val"></strong></span>
-                    <span class="pill">Deck <strong id="deck-count">0</strong></span>
-                    <span class="pill timer-pill" id="turn-timer-pill" style="display: none;">⏱️ <strong id="turn-timer-val"></strong></span>
-                </div>
-                <div id="turn-indicator" class="turn-indicator"></div>
-            </div>
-
-            <div id="cooked-banner" class="cooked-banner" style="display: none;"></div>
-            <div id="spectator-banner" class="spectator-banner" style="display: none;"></div>
-            <div id="phase-banner" class="phase-banner"></div>
-
-            <div class="game-board">
-                <div id="opponents-area" class="opponents-area"></div>
-
-                <div class="table-middle">
-                    <div class="center-area card-panel">
-                        <div class="deck-area">
-                            <div class="pile-slot">
-                                <span class="pile-label">Deck</span>
-                                <div class="card card-back deck-card" id="deck-pile" onclick="drawFromDeck()">
-                                    <span class="deck-badge" id="deck-pile-count">0</span>
+                        <div id="panel-solo" class="mode-panel active" role="tabpanel" aria-labelledby="tab-solo">
+                            <div class="solo-option">
+                                <span class="field-label" id="solo-bots-label">AI Opponents</span>
+                                <div id="solo-bots-group" class="seg-group" role="group" aria-labelledby="solo-bots-label">
+                                    <button type="button" class="seg-btn" data-bots="1" aria-pressed="false" onclick="selectSoloBots(1)">1 Bot</button>
+                                    <button type="button" class="seg-btn active" data-bots="2" aria-pressed="true" onclick="selectSoloBots(2)">2 Bots</button>
+                                    <button type="button" class="seg-btn" data-bots="3" aria-pressed="false" onclick="selectSoloBots(3)">3 Bots</button>
                                 </div>
                             </div>
-                            <div class="pile-slot">
-                                <span class="pile-label">Discard</span>
-                                <div class="card discard-card empty-slot" id="discard-pile" onclick="drawFromDiscard()">
-                                    <span>Empty</span>
+                            <div class="solo-option">
+                                <span class="field-label" id="solo-diff-label">Difficulty</span>
+                                <div id="solo-diff-group" class="seg-group" role="group" aria-labelledby="solo-diff-label">
+                                    <button type="button" class="seg-btn" data-diff="easy" aria-pressed="false" onclick="selectSoloDifficulty('easy')">Easy</button>
+                                    <button type="button" class="seg-btn active" data-diff="medium" aria-pressed="true" onclick="selectSoloDifficulty('medium')">Medium</button>
+                                    <button type="button" class="seg-btn" data-diff="hard" aria-pressed="false" onclick="selectSoloDifficulty('hard')">Hard</button>
+                                </div>
+                            </div>
+                            <div class="solo-option">
+                                <span class="field-label" id="solo-carrots-label">Starting Carrots</span>
+                                <div id="solo-carrots-group" class="seg-group cols-2" role="group" aria-labelledby="solo-carrots-label">
+                                    <button type="button" class="seg-btn active" data-carrots="4" aria-pressed="true" onclick="selectSoloCarrots(4)">4 Carrots</button>
+                                    <button type="button" class="seg-btn" data-carrots="6" aria-pressed="false" onclick="selectSoloCarrots(6)">6 Carrots</button>
+                                </div>
+                            </div>
+                            <div class="solo-option">
+                                <span class="field-label" id="solo-target-label">Match Mode</span>
+                                <div id="solo-target-group" class="seg-group" role="group" aria-labelledby="solo-target-label">
+                                    <button type="button" class="seg-btn active" data-target="0" aria-pressed="true" onclick="selectSoloTarget(0)">Single Round</button>
+                                    <button type="button" class="seg-btn" data-target="50" aria-pressed="false" onclick="selectSoloTarget(50)">To 50 pts</button>
+                                    <button type="button" class="seg-btn" data-target="100" aria-pressed="false" onclick="selectSoloTarget(100)">To 100 pts</button>
+                                </div>
+                            </div>
+                            <button type="button" id="play-solo-btn" onclick="createSoloGame()" class="btn primary full-width">Play Solo vs AI</button>
+                        </div>
+
+                        <div id="panel-multi" class="mode-panel" role="tabpanel" aria-labelledby="tab-multi">
+                            <div class="button-group">
+                                <button type="button" id="create-room-btn" onclick="createRoom()" class="btn primary">Create New Room</button>
+                                <div class="divider" id="multi-divider"><span>or join an existing table</span></div>
+                                <div class="join-row" id="join-row">
+                                    <label class="sr-only" for="room-code-input">Room Code</label>
+                                    <input type="text" id="room-code-input" placeholder="ROOM CODE" maxlength="12" autocomplete="off" style="text-transform: uppercase;">
+                                    <button type="button" id="join-room-btn" onclick="joinRoom()" class="btn secondary">Join</button>
                                 </div>
                             </div>
                         </div>
+                    </div>
 
-                        <div id="recent-discards" class="recent-discards" style="display: none;"></div>
-                        <div id="action-buttons" class="action-buttons"></div>
-                        <div id="emote-bar" class="emote-bar" aria-label="Quick reactions">
-                            <button type="button" class="emote-btn" onclick="sendReaction('🥕')" title="React 🥕">🥕</button>
-                            <button type="button" class="emote-btn" onclick="sendReaction('🔥')" title="React 🔥">🔥</button>
-                            <button type="button" class="emote-btn" onclick="sendReaction('😱')" title="React 😱">😱</button>
-                            <button type="button" class="emote-btn" onclick="sendReaction('👀')" title="React 👀">👀</button>
-                            <button type="button" class="emote-btn" onclick="sendReaction('👏')" title="React 👏">👏</button>
-                            <button type="button" class="emote-btn" onclick="sendReaction('💀')" title="React 💀">💀</button>
+                    <div class="quick-rules card-panel">
+                        <h3>How to Play</h3>
+                        <p class="quick-goal"><strong>Goal:</strong> Finish with the <strong>lowest total score</strong>.</p>
+                        <div class="quick-scoring-bar">
+                            <span>A = <strong>1</strong></span>
+                            <span>2–10 = <strong>Face</strong></span>
+                            <span>J/Q/Black K = <strong>10</strong></span>
+                            <span class="red-king-inline">Red K (♥/♦) = <strong>-1</strong></span>
+                        </div>
+                        <ul>
+                            <li>Start with <strong id="quick-rules-carrots">4 face-down carrots</strong>; memorize your bottom 2.</li>
+                            <li>On your turn, draw from the <strong>Deck</strong> or <strong>Discard</strong> and replace a carrot (or discard a deck card).</li>
+                            <li><strong>Powers (when discarded or replaced out):</strong> <strong>7</strong> peeks yours, <strong>8</strong> peeks an opponent's, <strong>9</strong> blind-swaps any two carrots.</li>
+                            <li><strong>Snap Match:</strong> Flip a matching-rank carrot onto a fresh discard to permanently <strong>remove it (0 pts)</strong>! Chains continue until someone misses (+2 penalty carrots).</li>
+                            <li>Call <strong>Cooked!</strong> at the end of your turn — everyone (including you) gets one final turn before scores reveal.</li>
+                        </ul>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Waiting Room Screen -->
+            <section id="waiting-screen" class="screen">
+                <div class="waiting-card card-panel">
+                    <h2>Waiting Room</h2>
+                    <div class="waiting-grid">
+                        <div class="room-code-display">
+                            <div class="room-code-label">Room Code</div>
+                            <div class="room-code-value" id="room-code-display"></div>
+                            <div class="copy-actions">
+                                <button type="button" onclick="copyRoomCode()" class="btn ghost small">Copy Code</button>
+                                <button type="button" onclick="copyInviteLink()" class="btn ghost small">Copy Invite Link</button>
+                                <button type="button" id="share-invite-btn" onclick="shareInviteLink()" class="btn ghost small" style="display: none;">Share</button>
+                            </div>
+                            <div class="qr-box">
+                                <img id="room-qr-img" class="room-qr-img" alt="Scan QR code to join room">
+                                <span class="qr-caption">Scan to join on mobile</span>
+                            </div>
+                        </div>
+
+                        <div class="waiting-right">
+                            <div class="players-header">
+                                <span>Players at Table</span>
+                                <span id="player-count-badge" class="badge">0 / 8</span>
+                            </div>
+                            <div id="players-list" class="players-list"></div>
+
+                            <div id="bot-controls" class="bot-controls" style="display: none;">
+                                <select id="bot-difficulty-select" class="bot-select" aria-label="Bot difficulty">
+                                    <option value="easy">Easy AI</option>
+                                    <option value="medium" selected>Medium AI</option>
+                                    <option value="hard">Hard AI</option>
+                                </select>
+                                <button type="button" id="add-bot-btn" onclick="addBot()" class="btn ghost small">+ Add AI Bot</button>
+                            </div>
+
+                            <div id="room-settings-panel" class="room-settings-panel" style="display: none;">
+                                <div class="room-setting-row">
+                                    <label for="setting-carrots">Carrots</label>
+                                    <select id="setting-carrots" class="bot-select" onchange="updateRoomSettings()">
+                                        <option value="4" selected>4 Carrots</option>
+                                        <option value="6">6 Carrots</option>
+                                    </select>
+                                </div>
+                                <div class="room-setting-row">
+                                    <label for="setting-target">Match</label>
+                                    <select id="setting-target" class="bot-select" onchange="updateRoomSettings()">
+                                        <option value="0" selected>Single Round</option>
+                                        <option value="50">To 50 pts</option>
+                                        <option value="100">To 100 pts</option>
+                                    </select>
+                                </div>
+                                <div class="room-setting-row">
+                                    <label for="setting-timer">Turn Timer</label>
+                                    <select id="setting-timer" class="bot-select" onchange="updateRoomSettings()">
+                                        <option value="0" selected>Off</option>
+                                        <option value="20">20 sec</option>
+                                        <option value="30">30 sec</option>
+                                        <option value="45">45 sec</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div id="room-settings-summary" class="room-settings-summary" style="display: none;"></div>
+
+                            <div class="waiting-actions">
+                                <button type="button" id="start-btn" onclick="startGame()" class="btn primary" style="display: none;">Start Game</button>
+                                <p id="waiting-msg" class="waiting-msg">Waiting for host to start the game...</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Game Screen -->
+            <section id="game-screen" class="screen">
+                <div class="game-header card-panel">
+                    <div class="game-info">
+                        <button type="button" class="pill clickable" id="room-pill-btn" onclick="openInviteModal()" title="Invite players or copy room code">
+                            <span>Room</span> <strong id="game-room-code"></strong>
+                        </button>
+                        <span class="pill host-pill" id="game-host-pill" style="display: none;"><span aria-hidden="true">👑</span> Host</span>
+                        <span class="pill"><span>Round</span> <strong id="round-number">1</strong></span>
+                        <span class="pill" id="match-target-pill" style="display: none;"><span>Goal</span> <strong id="match-target-val"></strong></span>
+                        <span class="pill"><span>Deck</span> <strong id="deck-count">0</strong></span>
+                        <span class="pill timer-pill" id="turn-timer-pill" style="display: none;"><span aria-hidden="true">⏱️</span> <strong id="turn-timer-val"></strong></span>
+                    </div>
+                    <div id="turn-indicator" class="turn-indicator" aria-live="polite" aria-atomic="true"></div>
+                </div>
+
+                <div id="cooked-banner" class="cooked-banner" role="alert" aria-live="assertive" style="display: none;"></div>
+                <div id="spectator-banner" class="spectator-banner" role="status" aria-live="polite" style="display: none;"></div>
+                <div id="phase-banner" class="phase-banner" aria-live="polite" aria-atomic="true"></div>
+
+                <div class="game-board">
+                    <div id="opponents-area" class="opponents-area"></div>
+
+                    <div class="table-middle">
+                        <div class="center-area card-panel">
+                            <div class="center-stage">
+                                <div class="deck-area">
+                                    <div class="pile-slot">
+                                        <span class="pile-label">Deck <kbd class="kbd-hint">D</kbd></span>
+                                        <div class="card card-back deck-card" id="deck-pile" onclick="drawFromDeck()">
+                                            <span class="deck-badge" id="deck-pile-count">0</span>
+                                        </div>
+                                    </div>
+                                    <div class="pile-slot">
+                                        <span class="pile-label">Discard <kbd class="kbd-hint">F</kbd></span>
+                                        <div class="card discard-card empty-slot" id="discard-pile" onclick="drawFromDiscard()">
+                                            <span>Empty</span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div id="drawn-tray" class="drawn-tray" style="display: none;"></div>
+                            </div>
+
+                            <div class="center-meta-row">
+                                <div id="recent-discards" class="recent-discards" style="display: none;"></div>
+                                <div id="action-buttons" class="action-buttons"></div>
+                            </div>
+
+                            <div id="emote-bar" class="emote-bar" role="group" aria-label="Quick reactions">
+                                <button type="button" class="emote-btn" onclick="sendReaction('🥕')" title="React carrot" aria-label="React with carrot">🥕</button>
+                                <button type="button" class="emote-btn" onclick="sendReaction('🔥')" title="React fire" aria-label="React with fire">🔥</button>
+                                <button type="button" class="emote-btn" onclick="sendReaction('😱')" title="React shocked" aria-label="React with shocked face">😱</button>
+                                <button type="button" class="emote-btn" onclick="sendReaction('👀')" title="React eyes" aria-label="React with eyes">👀</button>
+                                <button type="button" class="emote-btn" onclick="sendReaction('👏')" title="React clap" aria-label="React with applause">👏</button>
+                                <button type="button" class="emote-btn" onclick="sendReaction('💀')" title="React skull" aria-label="React with skull">💀</button>
+                            </div>
+                        </div>
+
+                        <div class="activity-panel card-panel collapsed-mobile" id="activity-panel">
+                            <div class="activity-header">
+                                <span class="activity-title">Table Feed</span>
+                                <span id="feed-latest-preview" class="feed-latest-preview"></span>
+                                <button type="button" id="feed-toggle-btn" class="btn ghost small feed-toggle-btn" aria-expanded="false" aria-controls="action-log" onclick="toggleMobileFeed()">Show</button>
+                            </div>
+                            <ul id="action-log" class="action-log"></ul>
                         </div>
                     </div>
 
-                    <div class="activity-panel card-panel collapsed-mobile" id="activity-panel">
-                        <div class="activity-header">
-                            <span class="activity-title">Table Feed</span>
-                            <span id="feed-latest-preview" class="feed-latest-preview"></span>
-                            <button type="button" id="feed-toggle-btn" class="btn ghost small feed-toggle-btn" onclick="toggleMobileFeed()">Show</button>
+                    <div class="my-area card-panel" id="my-area">
+                        <div class="my-area-header">
+                            <h3>Your Carrots <span id="my-score-hint" class="muted-tag"></span></h3>
+                            <button type="button" id="ack-peek-btn" onclick="acknowledgePeek()" class="btn ghost small" style="display: none;">Hide Bottom 2 <kbd class="kbd-hint">H</kbd></button>
                         </div>
-                        <ul id="action-log" class="action-log"></ul>
+
+                        <div id="coach-hint" class="coach-hint" aria-live="polite" aria-atomic="true" style="display: none;"></div>
+                        <div id="my-carrots" class="carrots-grid"></div>
                     </div>
                 </div>
+            </section>
 
-                <div class="my-area card-panel" id="my-area">
-                    <div class="my-area-header">
-                        <h3>Your Carrots <span id="my-score-hint" class="muted-tag"></span></h3>
-                        <button type="button" id="ack-peek-btn" onclick="acknowledgePeek()" class="btn ghost small" style="display: none;">Hide Bottom 2</button>
+            <!-- Game Over Screen -->
+            <section id="gameover-screen" class="screen">
+                <div class="gameover-card card-panel">
+                    <h2 id="gameover-title">Game Over!</h2>
+                    <p id="gameover-subtitle" class="gameover-subtitle"></p>
+                    <div id="match-banner" class="match-banner" style="display: none;"></div>
+                    <div id="final-scores" class="scores-list"></div>
+                    <p id="gameover-scoring-legend" class="scoring-legend">Lowest score wins · A = 1 · 2–10 = Face · J/Q/Black K = 10 · Red K (♥/♦) = -1 · Cleared/Snapped = 0 pts</p>
+                    <div id="round-history" class="round-history" style="display: none;"></div>
+                    <details id="gameover-final-plays" class="final-plays-box" style="display: none;">
+                        <summary>Last 5 Plays</summary>
+                        <ul id="gameover-final-plays-list" class="action-log"></ul>
+                    </details>
+                    <div class="gameover-actions">
+                        <button type="button" id="play-again-btn" onclick="playAgain()" class="btn primary" style="display: none;">Play Next Round</button>
+                        <p id="play-again-wait-msg" class="waiting-msg" style="display: none;">Waiting for host to start the next round...</p>
+                        <div class="gameover-secondary-actions">
+                            <button type="button" id="share-recap-btn" onclick="shareRoundRecap()" class="btn ghost small"><span aria-hidden="true">📋</span> Copy Recap</button>
+                            <button type="button" id="return-waiting-btn" onclick="returnToWaitingRoom()" class="btn ghost small" style="display: none;">Back to Waiting Room</button>
+                        </div>
+                        <button type="button" onclick="leaveRoom()" class="btn secondary">Leave Table</button>
                     </div>
-
-                    <div id="coach-hint" class="coach-hint" style="display: none;"></div>
-                    <div id="drawn-tray" class="drawn-tray" style="display: none;"></div>
-                    <div id="my-carrots" class="carrots-grid"></div>
                 </div>
-            </div>
-        </section>
-
-        <!-- Game Over Screen -->
-        <section id="gameover-screen" class="screen">
-            <div class="gameover-card card-panel">
-                <h2 id="gameover-title">Game Over!</h2>
-                <p id="gameover-subtitle" class="gameover-subtitle"></p>
-                <div id="match-banner" class="match-banner" style="display: none;"></div>
-                <div id="final-scores" class="scores-list"></div>
-                <div id="round-history" class="round-history" style="display: none;"></div>
-                <div class="gameover-actions">
-                    <button type="button" id="play-again-btn" onclick="playAgain()" class="btn primary" style="display: none;">Play Next Round</button>
-                    <p id="play-again-wait-msg" class="waiting-msg" style="display: none;">Waiting for host to start the next round...</p>
-                    <button type="button" onclick="leaveRoom()" class="btn secondary">Leave Table</button>
-                </div>
-            </div>
-        </section>
+            </section>
+        </main>
     </div>
 
     <!-- Rules Modal -->
-    <div id="rules-modal" class="modal" style="display: none;" onclick="if (event.target === this) closeRulesModal()">
+    <div id="rules-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="rules-modal-title" style="display: none;" onclick="if (event.target === this) closeRulesModal()">
         <div class="modal-content rules-modal-content">
-            <h3>Carrots — Rules &amp; Scoring</h3>
-            <div class="rules-body">
+            <div class="modal-header">
+                <h3 id="rules-modal-title" tabindex="-1">Carrots — Rules &amp; Scoring</h3>
+                <button type="button" class="modal-close-btn" onclick="closeRulesModal()" aria-label="Close rules">✕</button>
+            </div>
+            <div class="modal-body rules-body">
                 <p><strong>Setup:</strong> Each player gets 4 face-down carrots (or 6 if configured) and may memorize their bottom 2 cards. One card starts face-up on the discard pile.</p>
                 <p><strong>Your Turn:</strong> Draw from the <strong>Deck</strong> or take the top <strong>Discard</strong> card. Replace one of your carrots face-down (discarding the old one), or if you drew from the deck, you may discard it directly.</p>
-                <p><strong>Powers (on discard):</strong></p>
+                <p><strong>Powers (whenever a 7, 8, or 9 hits the discard pile — from the deck OR replaced out of your hand; not from Snap Matches):</strong></p>
                 <ul>
                     <li><strong>7:</strong> Privately peek at one of your own carrots.</li>
                     <li><strong>8:</strong> Privately peek at one of an opponent's carrots.</li>
                     <li><strong>9:</strong> Blind-swap any two carrots on the table.</li>
                 </ul>
-                <p><strong>Snap Matching:</strong> Whenever a card is discarded on a turn, any player can click <strong>Snap Match</strong> and flip one of their own carrots. Equivalent-rank snaps can chain as many times as you like until the next turn draw or someone makes a mistake—a wrong flip discards that card, adds 2 face-down penalty carrots, and closes snapping.</p>
+                <p><strong>Snap Matching:</strong> Whenever a card is discarded on a turn (including after resolving a Power 7/8/9, until the next draw), any player can click <strong>Snap Match</strong> and flip one of their own carrots. Matching-rank snaps remove the card (0 pts) and can chain until someone misses—a wrong flip adds up to 2 penalty carrots and closes snapping.</p>
                 <p><strong>Cooked &amp; Scoring:</strong> At the end of your turn, call <strong>Carrots are Cooked!</strong> Every player — including the caller — gets one final turn, then lowest total wins.</p>
                 <div class="scoring-grid">
                     <span>Ace = <strong>1</strong></span>
                     <span>2–10 = <strong>Face Value</strong></span>
                     <span>J / Q / Black K = <strong>10</strong></span>
-                    <span class="red-king-badge">Red K (♥/♦) = <strong>-1</strong></span>
+                    <span class="red-king-badge">Red K (K♥ / K♦) = <strong>-1</strong></span>
                 </div>
-                <p><strong>Keyboard Shortcuts (Desktop):</strong></p>
-                <div class="shortcuts-grid">
-                    <span><kbd>D</kbd> Draw Deck</span>
-                    <span><kbd>F</kbd> Draw Discard</span>
-                    <span><kbd>X</kbd> Discard Card</span>
-                    <span><kbd>S</kbd> Snap Match</span>
-                    <span><kbd>E</kbd> End Turn</span>
-                    <span><kbd>C</kbd> Call Cooked</span>
-                    <span><kbd>1–8</kbd> Pick Carrot</span>
-                    <span><kbd>?</kbd> Open Rules</span>
+                <div class="shortcuts-section">
+                    <p><strong>Keyboard Shortcuts (Desktop):</strong></p>
+                    <div class="shortcuts-grid">
+                        <span><kbd>D</kbd> Draw Deck</span>
+                        <span><kbd>F</kbd> Draw Discard</span>
+                        <span><kbd>X</kbd> Discard / Skip Power</span>
+                        <span><kbd>S</kbd> Snap Match</span>
+                        <span><kbd>E</kbd> End Turn</span>
+                        <span><kbd>C</kbd> Call Cooked</span>
+                        <span><kbd>1–9,0</kbd> Pick Own Carrot</span>
+                        <span><kbd>Arrows</kbd> Target Opp (8/9)</span>
+                        <span><kbd>H</kbd> Hide Peek</span>
+                        <span><kbd>V</kbd> AI Speed</span>
+                        <span><kbd>M</kbd> Mute Sound</span>
+                        <span><kbd>T</kbd> Stats · <kbd>Esc</kbd> Back</span>
+                    </div>
                 </div>
             </div>
             <div class="modal-actions">
@@ -320,13 +370,60 @@
     </div>
 
     <!-- Stats Modal -->
-    <div id="stats-modal" class="modal" style="display: none;" onclick="if (event.target === this) closeStatsModal()">
+    <div id="stats-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="stats-modal-title" style="display: none;" onclick="if (event.target === this) closeStatsModal()">
         <div class="modal-content">
-            <h3>📊 Career Stats</h3>
-            <div id="stats-grid" class="stats-grid"></div>
+            <div class="modal-header">
+                <h3 id="stats-modal-title" tabindex="-1"><span aria-hidden="true">📊</span> Career Stats</h3>
+                <button type="button" class="modal-close-btn" onclick="closeStatsModal()" aria-label="Close stats">✕</button>
+            </div>
+            <div class="modal-body">
+                <div id="stats-grid" class="stats-grid"></div>
+            </div>
             <div class="modal-actions">
-                <button type="button" onclick="resetCareerStats()" class="btn secondary small">Reset Stats</button>
+                <button type="button" onclick="promptResetCareerStats()" class="btn secondary small">Reset Stats</button>
                 <button type="button" onclick="closeStatsModal()" class="btn primary">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Invite Modal (In-Game) -->
+    <div id="invite-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title" style="display: none;" onclick="if (event.target === this) closeInviteModal()">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="invite-modal-title" tabindex="-1">Invite to Table</h3>
+                <button type="button" class="modal-close-btn" onclick="closeInviteModal()" aria-label="Close invite">✕</button>
+            </div>
+            <div class="modal-body" style="text-align: center;">
+                <div class="room-code-value" id="invite-modal-code"></div>
+                <div class="copy-actions">
+                    <button type="button" onclick="copyRoomCode()" class="btn ghost small">Copy Code</button>
+                    <button type="button" onclick="copyInviteLink()" class="btn ghost small">Copy Invite Link</button>
+                    <button type="button" id="invite-modal-share-btn" onclick="shareInviteLink()" class="btn ghost small" style="display: none;">Share</button>
+                </div>
+                <div class="qr-box">
+                    <img id="invite-modal-qr-img" class="room-qr-img" alt="Scan QR code to join room">
+                    <span class="qr-caption">Latecomers spectate &amp; join automatically next round</span>
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button type="button" onclick="closeInviteModal()" class="btn primary">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Confirm Modal -->
+    <div id="confirm-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" style="display: none;" onclick="if (event.target === this) closeConfirmModal()">
+        <div class="modal-content" style="max-width: 400px;">
+            <div class="modal-header">
+                <h3 id="confirm-modal-title" tabindex="-1">Confirm Action</h3>
+                <button type="button" class="modal-close-btn" onclick="closeConfirmModal()" aria-label="Cancel">✕</button>
+            </div>
+            <div class="modal-body">
+                <p id="confirm-modal-msg" style="text-align: center; color: var(--text-muted);"></p>
+            </div>
+            <div class="modal-actions">
+                <button type="button" onclick="closeConfirmModal()" class="btn ghost">Cancel</button>
+                <button type="button" id="confirm-modal-ok-btn" onclick="runConfirmedAction()" class="btn warning">Confirm</button>
             </div>
         </div>
     </div>

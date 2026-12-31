@@ -218,7 +218,36 @@ def draw_from_deck_pile(room):
     return card, reshuffled
 
 
+def _ensure_power_timer_grace(room, min_seconds=10):
+    if not room.turn_timer_seconds or room.turn_timer_seconds <= 0 or room.turn_started_at is None:
+        return
+    now = timezone.now()
+    remaining = (room.turn_started_at + timedelta(seconds=room.turn_timer_seconds) - now).total_seconds()
+    if remaining < min_seconds:
+        desired_start = now - timedelta(seconds=max(0, room.turn_timer_seconds - min_seconds))
+        if desired_start > room.turn_started_at:
+            room.turn_started_at = desired_start
+
+
+def _seed_latecomer_scores(room):
+    if (room.target_score or 0) <= 0:
+        return
+    existing_scores = sorted(
+        (p.total_score or 0)
+        for p in room.players.filter(is_spectator=False)
+    )
+    if not existing_scores:
+        return
+    median_score = existing_scores[len(existing_scores) // 2]
+    for spec in room.players.filter(is_spectator=True, total_score=0):
+        spec.total_score = median_score
+        spec.save(update_fields=['total_score'])
+
+
 def start_game(room, increment_round=False, reset_match=False):
+    if increment_round and not reset_match:
+        _seed_latecomer_scores(room)
+
     room.players.filter(is_spectator=True).update(is_spectator=False)
     _repack_positions(room.players.all())
     players = get_active_players(room)
@@ -379,7 +408,7 @@ def discard_from_hand(player, hand_card_index=0):
 
     hand = list(player.hand)
     if hand_card_index < 0 or hand_card_index >= len(hand):
-        hand_card_index = 0
+        return None, "Invalid hand card index"
 
     card = hand.pop(hand_card_index)
     player.hand = hand
@@ -401,6 +430,7 @@ def discard_from_hand(player, hand_card_index=0):
     if card['value'] in POWER_VALUES:
         room.turn_phase = 'power'
         room.pending_power = card['value']
+        _ensure_power_timer_grace(room)
         room.save()
     else:
         _finish_action_phase(room)
@@ -455,6 +485,7 @@ def replace_carrot(player, hand_card_index, carrot_index):
     if old_card['value'] in POWER_VALUES:
         room.turn_phase = 'power'
         room.pending_power = old_card['value']
+        _ensure_power_timer_grace(room)
         room.save()
     else:
         _finish_action_phase(room)
@@ -788,8 +819,34 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
             'penalties_added': 0,
         }, None
 
-    # Mistake: discard the flipped card, close snapping so nobody can snap on top
-    # of it, and deal up to 2 unseen face-down penalty carrots.
+    # Mistake: close snapping. If no unseen cards remain in deck + pre-miss discard,
+    # return the flipped card face-down so players cannot exploit a miss to swap into
+    # the top discard. Otherwise draw penalties BEFORE appending the mistake card.
+    available_unseen = len(room.deck) + max(0, len(room.discard_pile) - 1)
+    if available_unseen == 0:
+        room.match_open = False
+        player.save()
+        _append_log(
+            room,
+            'match_miss',
+            f"❌ {player.name} flipped {card_label(carrot)} (needed {top_discard['value']}) — deck empty, card returned face-down; snapping closed!",
+            highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
+            actor_id=player.id,
+            card=carrot,
+        )
+        room.save()
+        return {
+            'matched': False,
+            'revealed_card': carrot,
+            'penalties_added': 0,
+        }, None
+
+    penalties = []
+    for _ in range(2):
+        penalty, _ = draw_from_deck_pile(room)
+        if penalty:
+            penalties.append(penalty)
+
     discard_pile = list(room.discard_pile)
     discard_pile.append(carrot)
     room.discard_pile = discard_pile
@@ -802,14 +859,12 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
         player.refresh_from_db(fields=['ai_memory'])
 
     penalties_added = 0
-    for idx in range(2):
-        penalty, _ = draw_from_deck_pile(room)
-        if penalty:
-            if idx == 0:
-                player.set_carrot(carrot_index, penalty)
-            else:
-                player.add_penalty_carrot(penalty)
-            penalties_added += 1
+    for idx, penalty in enumerate(penalties):
+        if idx == 0:
+            player.set_carrot(carrot_index, penalty)
+        else:
+            player.add_penalty_carrot(penalty)
+        penalties_added += 1
 
     player.save()
     _append_log(
@@ -859,11 +914,17 @@ def calculate_scores(room):
             entry.pop('position', None)
         return raw_scores
 
-    raw_scores.sort(key=lambda x: (x['score'], x['position']))
+    summary = get_match_summary(room)
+    if summary['match_over']:
+        raw_scores.sort(key=lambda x: (x['total_score'], x['score'], x['position']))
+    else:
+        raw_scores.sort(key=lambda x: (x['score'], x['position']))
     if raw_scores:
-        min_score = raw_scores[0]['score']
+        min_score = min(entry['score'] for entry in raw_scores)
+        match_winner_set = set(summary['match_winner_ids'])
         for entry in raw_scores:
             entry['is_winner'] = (entry['score'] == min_score)
+            entry['is_match_winner'] = (entry['player_id'] in match_winner_set)
             entry.pop('position', None)
     return raw_scores
 
@@ -1043,6 +1104,28 @@ def convert_player_to_bot(host, target_player_id):
     )
     room.save()
     return target, None
+
+
+def return_to_waiting_room(host):
+    room = host.room
+    if not is_player_host(room, host):
+        return False, "Only the host can return to the waiting room"
+    if room.state != 'finished':
+        return False, "Can only return to waiting room after a round finishes"
+
+    room.state = 'waiting'
+    room.turn_phase = 'draw'
+    room.drawn_source = ''
+    room.pending_power = ''
+    room.match_open = False
+    room.turn_started_at = None
+    room.round_number = len(room.round_history or []) + 1
+    _seed_latecomer_scores(room)
+    room.players.filter(is_spectator=True).update(is_spectator=False)
+    _repack_positions(room.players.all())
+    _append_log(room, 'waiting', f"{host.name} returned the table to the waiting room.")
+    room.save()
+    return True, None
 
 
 def add_reaction(player, emoji):
