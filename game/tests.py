@@ -1651,12 +1651,14 @@ class TestImprovementsAndLifecycle(TestCase):
         room.discard_pile = [make_card('4', 'clubs')]
         room.save()
 
-        r_react = self.client.post(
-            '/api/ai-step/',
-            data=json.dumps({'player_id': human.id, 'mode': 'reactive_snap'}),
-            content_type='application/json',
-            HTTP_X_PLAYER_TOKEN=human.token,
-        )
+        from unittest import mock
+        with mock.patch('game.ai_player.random.random', return_value=0.0):
+            r_react = self.client.post(
+                '/api/ai-step/',
+                data=json.dumps({'player_id': human.id, 'mode': 'reactive_snap'}),
+                content_type='application/json',
+                HTTP_X_PLAYER_TOKEN=human.token,
+            )
         self.assertEqual(r_react.status_code, 200)
         self.assertTrue(r_react.json()['acted'])
         self.assertEqual(r_react.json()['step'], 'reactive_snap')
