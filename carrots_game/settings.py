@@ -68,7 +68,10 @@ DATABASES = {
     )
 }
 if DATABASES['default'].get('ENGINE', '').endswith('sqlite3'):
-    DATABASES['default'].setdefault('OPTIONS', {})['timeout'] = 20
+    DATABASES['default'].setdefault('OPTIONS', {}).update({
+        'timeout': 20,
+        'transaction_mode': 'IMMEDIATE',
+    })
 
 AUTH_PASSWORD_VALIDATORS = []
 

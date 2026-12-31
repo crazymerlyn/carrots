@@ -819,9 +819,9 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
             'penalties_added': 0,
         }, None
 
-    # Mistake: close snapping. If no unseen cards remain in deck + pre-miss discard,
-    # return the flipped card face-down so players cannot exploit a miss to swap into
-    # the top discard. Otherwise draw penalties BEFORE appending the mistake card.
+    # Mistake: close snapping. If fewer than 2 unseen cards remain, avoid giving
+    # a free blind upgrade (0 net penalty cards): keep the flipped card face-down
+    # in its slot and add 1 extra penalty card if one is available.
     available_unseen = len(room.deck) + max(0, len(room.discard_pile) - 1)
     if available_unseen == 0:
         room.match_open = False
@@ -839,6 +839,29 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
             'matched': False,
             'revealed_card': carrot,
             'penalties_added': 0,
+        }, None
+
+    if available_unseen == 1:
+        penalty, _ = draw_from_deck_pile(room)
+        penalties_added = 0
+        if penalty:
+            player.add_penalty_carrot(penalty)
+            penalties_added = 1
+        room.match_open = False
+        player.save()
+        _append_log(
+            room,
+            'match_miss',
+            f"❌ {player.name} flipped {card_label(carrot)} (needed {top_discard['value']}) — kept face-down + {penalties_added} penalty carrot(s); snapping closed!",
+            highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
+            actor_id=player.id,
+            card=carrot,
+        )
+        room.save()
+        return {
+            'matched': False,
+            'revealed_card': carrot,
+            'penalties_added': penalties_added,
         }, None
 
     penalties = []
@@ -1113,15 +1136,21 @@ def return_to_waiting_room(host):
     if room.state != 'finished':
         return False, "Can only return to waiting room after a round finishes"
 
+    match_was_over = get_match_summary(room)['match_over']
     room.state = 'waiting'
     room.turn_phase = 'draw'
     room.drawn_source = ''
     room.pending_power = ''
     room.match_open = False
     room.turn_started_at = None
-    room.round_number = len(room.round_history or []) + 1
-    _seed_latecomer_scores(room)
-    room.players.filter(is_spectator=True).update(is_spectator=False)
+    if match_was_over:
+        room.round_number = 1
+        room.round_history = []
+        room.players.all().update(total_score=0, wins=0, is_spectator=False)
+    else:
+        room.round_number = len(room.round_history or []) + 1
+        _seed_latecomer_scores(room)
+        room.players.filter(is_spectator=True).update(is_spectator=False)
     _repack_positions(room.players.all())
     _append_log(room, 'waiting', f"{host.name} returned the table to the waiting room.")
     room.save()

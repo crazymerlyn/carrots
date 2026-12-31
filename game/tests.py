@@ -1880,3 +1880,103 @@ class TestIteration1Fixes(TestCase):
                 HTTP_X_PLAYER_TOKEN=p0.token,
             )
             self.assertEqual(r.status_code, 400)
+
+
+class TestIteration2Fixes(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+
+    def test_wrong_snap_with_one_unseen_card_adds_penalty_without_upgrade(self):
+        room, players = create_started_game(2)
+        p0 = players[0]
+        p0.carrots = [make_card('Q', 'spades'), make_card('2', 'hearts'), make_card('3', 'clubs'), make_card('4', 'diamonds')]
+        p0.save()
+        room.deck = [make_card('A', 'hearts')]
+        room.discard_pile = [make_card('5', 'hearts')]
+        room.match_open = True
+        room.save()
+
+        res, err = game_logic.try_match_carrot(p0, 0)
+        self.assertIsNone(err)
+        self.assertFalse(res['matched'])
+        self.assertEqual(res['penalties_added'], 1)
+        p0.refresh_from_db()
+        room.refresh_from_db()
+        self.assertEqual(p0.get_carrot(0), make_card('Q', 'spades'))
+        self.assertEqual(len(p0.carrots), 5)
+        self.assertEqual(p0.get_carrot(4), make_card('A', 'hearts'))
+        self.assertFalse(room.match_open)
+
+    def test_return_to_waiting_room_after_match_over_resets_match_state(self):
+        room = Room.objects.create(target_score=50, round_number=2, state='finished')
+        host = Player.objects.create(room=room, name='Host', position=0, is_host=True, total_score=55, wins=1)
+        guest = Player.objects.create(room=room, name='Guest', position=1, total_score=40, wins=1)
+        spec = Player.objects.create(room=room, name='Spec', position=2, is_spectator=True, total_score=0)
+        room.round_history = [{'round': 1, 'scores': []}, {'round': 2, 'scores': []}]
+        room.save()
+
+        ok, err = game_logic.return_to_waiting_room(host)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        room.refresh_from_db()
+        host.refresh_from_db()
+        guest.refresh_from_db()
+        spec.refresh_from_db()
+        self.assertEqual(room.state, 'waiting')
+        self.assertEqual(room.round_number, 1)
+        self.assertEqual(room.round_history, [])
+        self.assertEqual(host.total_score, 0)
+        self.assertEqual(host.wins, 0)
+        self.assertEqual(guest.total_score, 0)
+        self.assertEqual(guest.wins, 0)
+        self.assertFalse(spec.is_spectator)
+
+    def test_return_to_waiting_room_mid_match_preserves_scores_and_seeds_latecomer(self):
+        room = Room.objects.create(target_score=50, round_number=1, state='finished')
+        host = Player.objects.create(room=room, name='Host', position=0, is_host=True, total_score=20, wins=1)
+        Player.objects.create(room=room, name='Guest', position=1, total_score=34, wins=0)
+        spec = Player.objects.create(room=room, name='Late', position=2, is_spectator=True, total_score=0)
+        room.round_history = [{'round': 1, 'scores': []}]
+        room.save()
+
+        ok, err = game_logic.return_to_waiting_room(host)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        room.refresh_from_db()
+        spec.refresh_from_db()
+        self.assertEqual(room.round_number, 2)
+        self.assertEqual(len(room.round_history), 1)
+        self.assertEqual(spec.total_score, 34)
+        self.assertFalse(spec.is_spectator)
+
+    def test_bool_hand_card_index_rejected_and_scores_exposes_state_version(self):
+        room, players = create_started_game(2)
+        p0 = players[0]
+        room.turn_phase = 'action'
+        room.drawn_source = 'deck'
+        room.save()
+        p0.hand = [make_card('5', 'hearts')]
+        p0.save()
+
+        r_disc = self.client.post(
+            '/api/discard-card/',
+            data=json.dumps({'player_id': p0.id, 'hand_card_index': True}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=p0.token,
+        )
+        self.assertEqual(r_disc.status_code, 400)
+
+        r_rep = self.client.post(
+            '/api/replace-carrot/',
+            data=json.dumps({'player_id': p0.id, 'hand_card_index': True, 'carrot_index': 0}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=p0.token,
+        )
+        self.assertEqual(r_rep.status_code, 400)
+
+        r_scores = self.client.get(f'/api/scores/{room.code}/')
+        self.assertEqual(r_scores.status_code, 200)
+        self.assertIn('state_version', r_scores.json())
+        self.assertEqual(r_scores.json()['state_version'], room.state_version)

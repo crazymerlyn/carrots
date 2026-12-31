@@ -90,7 +90,7 @@ summary:focus-visible,
     align-items: center;
 }
 
-.mobile-menu-btn {
+.btn.mobile-menu-btn {
     display: none;
 }
 
@@ -817,8 +817,8 @@ input[type="text"]::placeholder {
 
 .phase-banner.snap-active {
     color: #ffe082;
-    background: rgba(245, 185, 66, 0.2);
-    border: 1px solid rgba(245, 185, 66, 0.6);
+    background: rgba(16, 42, 29, 0.84);
+    border: 1px solid rgba(245, 185, 66, 0.72);
 }
 
 /* Game Board Layout — compact single-viewport desktop canvas */
@@ -1192,9 +1192,11 @@ body.four-color-deck .card.clubs {
 
 .red-king-chip {
     position: absolute;
-    bottom: 4px;
-    left: 50%;
-    transform: translateX(-50%);
+    top: 4px;
+    right: 4px;
+    left: auto;
+    bottom: auto;
+    transform: none;
     background: #1c2420;
     color: #ffe082;
     border: 1px solid #f5b942;
@@ -1209,7 +1211,9 @@ body.four-color-deck .card.clubs {
 .opponent .red-king-chip {
     font-size: 0.5rem;
     padding: 0 3px;
-    bottom: 2px;
+    top: 2px;
+    right: 2px;
+    bottom: auto;
 }
 
 .card-corner {
@@ -1802,6 +1806,17 @@ kbd {
     font-size: 1.15rem;
 }
 
+.score-card-chip .card-corner.bottom-right {
+    display: none;
+}
+
+.score-card-chip .red-king-chip {
+    font-size: 0.5rem;
+    padding: 0 3px;
+    top: 3px;
+    right: 3px;
+}
+
 .score-pts {
     font-size: 0.72rem;
     color: var(--text-muted);
@@ -1840,10 +1855,10 @@ kbd {
     max-width: none;
 }
 
-/* Toasts — below top-bar and pointer-events: none so they never block clicks */
+/* Toasts — bottom-right and pointer-events: none so they never cover top-bar or turn indicator */
 .toast-container {
     position: fixed;
-    top: 58px;
+    bottom: 16px;
     right: 16px;
     z-index: 400;
     display: flex;
@@ -2109,7 +2124,7 @@ body.four-color-deck .recent-discard-chip.clubs { color: #2e7d32; }
 
 .reaction-bubble {
     position: fixed;
-    z-index: 360;
+    z-index: 150;
     pointer-events: none;
     background: rgba(16, 42, 29, 0.95);
     border: 1px solid var(--accent-gold);
@@ -2266,7 +2281,7 @@ body.four-color-deck .recent-discard-chip.clubs { color: #2e7d32; }
         margin-bottom: 8px;
     }
 
-    .mobile-menu-btn {
+    .btn.mobile-menu-btn {
         display: inline-flex;
         min-height: 38px;
     }

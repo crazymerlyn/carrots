@@ -879,9 +879,13 @@ def discard_card(request):
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
 
-    hand_card_index = _parse_int(data.get('hand_card_index', 0))
-    if hand_card_index is None:
+    raw_hand_idx = data.get('hand_card_index')
+    if raw_hand_idx is None:
         hand_card_index = 0
+    else:
+        hand_card_index = _parse_int(raw_hand_idx)
+        if hand_card_index is None:
+            return json_error("Invalid hand card index")
 
     with transaction.atomic():
         player, err_resp = _get_authenticated_player(request, data, lock_room=True)
@@ -906,9 +910,13 @@ def replace_carrot_view(request):
     except json.JSONDecodeError:
         return json_error("Invalid JSON")
 
-    hand_card_index = _parse_int(data.get('hand_card_index', 0))
-    if hand_card_index is None:
+    raw_hand_idx = data.get('hand_card_index')
+    if raw_hand_idx is None:
         hand_card_index = 0
+    else:
+        hand_card_index = _parse_int(raw_hand_idx)
+        if hand_card_index is None:
+            return json_error("Invalid hand card index")
 
     carrot_index = _parse_int(data.get('carrot_index'))
     if carrot_index is None:
@@ -1098,6 +1106,7 @@ def scores(request, room_code):
     return JsonResponse({
         'room_code': room.code,
         'state': room.state,
+        'state_version': room.state_version,
         'round_number': room.round_number,
         'scores': scores_data,
         'target_score': summary['target_score'],
