@@ -93,12 +93,12 @@ try {
     await page.click('button:has-text("Discard Drawn Card")');
 
     const skipBtn = page.locator('button:has-text("Skip Power")');
+    const endBtn = page.locator('button:has-text("End Turn")');
+    await skipBtn.or(endBtn).waitFor({ state: 'visible', timeout: 5000 });
     if (await skipBtn.isVisible()) {
         await skipBtn.click();
+        await endBtn.waitFor({ state: 'visible', timeout: 5000 });
     }
-
-    const endBtn = page.locator('button:has-text("End Turn")');
-    await endBtn.waitFor({ state: 'visible', timeout: 5000 });
     await endBtn.click();
 
     // Clean leave back to lobby
