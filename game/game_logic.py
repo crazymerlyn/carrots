@@ -143,7 +143,16 @@ def _ai_observe_swap(room, p1_id, i1, p2_id, i2):
         ai.save(update_fields=['ai_memory'])
 
 
-def _append_log(room, event_type, message, highlights=None, actor_id=None, card=None):
+def _append_log(
+    room,
+    event_type,
+    message,
+    highlights=None,
+    actor_id=None,
+    card=None,
+    kept_face_down=None,
+    penalties_added=None,
+):
     log = list(room.action_log or [])
     next_id = (log[-1]['id'] + 1) if log else 1
     entry = {
@@ -156,6 +165,10 @@ def _append_log(room, event_type, message, highlights=None, actor_id=None, card=
         entry['actor_id'] = actor_id
     if card is not None:
         entry['card'] = card
+    if kept_face_down is not None:
+        entry['kept_face_down'] = bool(kept_face_down)
+    if penalties_added is not None:
+        entry['penalties_added'] = int(penalties_added)
     log.append(entry)
     if len(log) > MAX_LOG_ENTRIES:
         log = log[-MAX_LOG_ENTRIES:]
@@ -229,23 +242,29 @@ def _ensure_power_timer_grace(room, min_seconds=10):
             room.turn_started_at = desired_start
 
 
-def _seed_latecomer_scores(room):
+def get_latecomer_seed_score(room):
     if (room.target_score or 0) <= 0:
-        return
+        return 0
     existing_scores = sorted(
         (p.total_score or 0)
         for p in room.players.filter(is_spectator=False)
     )
     if not existing_scores:
+        return 0
+    return existing_scores[len(existing_scores) // 2]
+
+
+def _seed_latecomer_scores(room):
+    if (room.target_score or 0) <= 0:
         return
-    median_score = existing_scores[len(existing_scores) // 2]
+    median_score = get_latecomer_seed_score(room)
     for spec in room.players.filter(is_spectator=True, total_score=0):
         spec.total_score = median_score
         spec.save(update_fields=['total_score'])
 
 
 def start_game(room, increment_round=False, reset_match=False):
-    if increment_round and not reset_match:
+    if not reset_match and (increment_round or (room.round_number or 1) > 1 or bool(room.round_history)):
         _seed_latecomer_scores(room)
 
     room.players.filter(is_spectator=True).update(is_spectator=False)
@@ -276,6 +295,7 @@ def start_game(room, increment_round=False, reset_match=False):
     room.action_log = []
     room.reactions = []
     room.turn_started_at = timezone.now()
+    room.finished_at = None
 
     if players:
         room.current_turn_index = (room.round_number - 1) % len(players)
@@ -707,6 +727,8 @@ def finish_round_now(room, message="🏁 Game over! Final carrots revealed."):
     room.drawn_source = ''
     room.pending_power = ''
     room.turn_started_at = None
+    if room.finished_at is None:
+        room.finished_at = timezone.now()
 
     scored = [(p, p.calculate_score()) for p in players]
     min_score = min(score for _, score in scored)
@@ -833,12 +855,15 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
             highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
             actor_id=player.id,
             card=carrot,
+            kept_face_down=True,
+            penalties_added=0,
         )
         room.save()
         return {
             'matched': False,
             'revealed_card': carrot,
             'penalties_added': 0,
+            'kept_face_down': True,
         }, None
 
     if available_unseen == 1:
@@ -856,12 +881,15 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
             highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
             actor_id=player.id,
             card=carrot,
+            kept_face_down=True,
+            penalties_added=penalties_added,
         )
         room.save()
         return {
             'matched': False,
             'revealed_card': carrot,
             'penalties_added': penalties_added,
+            'kept_face_down': True,
         }, None
 
     penalties = []
@@ -897,12 +925,15 @@ def try_match_carrot(player, carrot_index, target_player_id=None):
         highlights=[{'player_id': player.id, 'carrot_index': carrot_index}],
         actor_id=player.id,
         card=carrot,
+        kept_face_down=False,
+        penalties_added=penalties_added,
     )
     room.save()
     return {
         'matched': False,
         'revealed_card': carrot,
         'penalties_added': penalties_added,
+        'kept_face_down': False,
     }, None
 
 
@@ -1143,6 +1174,7 @@ def return_to_waiting_room(host):
     room.pending_power = ''
     room.match_open = False
     room.turn_started_at = None
+    room.finished_at = None
     if match_was_over:
         room.round_number = 1
         room.round_history = []

@@ -1982,3 +1982,186 @@ class TestIteration2Fixes(TestCase):
         self.assertEqual(r_scores.status_code, 200)
         self.assertIn('state_version', r_scores.json())
         self.assertEqual(r_scores.json()['state_version'], room.state_version)
+
+
+class TestVerifiedBugRegressions(TestCase):
+
+    @override_settings(RATELIMIT_ENABLED=True)
+    def test_db_backed_rate_limit_bucket_enforces_and_resets(self):
+        from .models import RateLimitBucket
+
+        RateLimitBucket.objects.all().delete()
+        from . import views
+        from django.test import RequestFactory
+
+        rf = RequestFactory()
+        req = rf.post('/api/create-room/', REMOTE_ADDR='203.0.113.42')
+        self.assertIsNone(views._check_rate_limit(req, 'test_bucket', limit=2, window_seconds=60))
+        self.assertIsNone(views._check_rate_limit(req, 'test_bucket', limit=2, window_seconds=60))
+        resp = views._check_rate_limit(req, 'test_bucket', limit=2, window_seconds=60)
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(resp['Retry-After'], '60')
+
+        bucket = RateLimitBucket.objects.get(key='rl:test_bucket:203.0.113.42')
+        self.assertEqual(bucket.count, 3)
+
+        # Once expired, counter resets to 1
+        bucket.expires_at = timezone.now() - timedelta(seconds=1)
+        bucket.save(update_fields=['expires_at'])
+        self.assertIsNone(views._check_rate_limit(req, 'test_bucket', limit=2, window_seconds=60))
+        bucket.refresh_from_db()
+        self.assertEqual(bucket.count, 1)
+
+    def test_non_dict_json_rejected_with_400(self):
+        for payload in ('null', '[]', '"hello"', '123', 'true'):
+            resp = self.client.post(
+                '/api/create-room/',
+                data=payload,
+                content_type='application/json',
+            )
+            self.assertEqual(resp.status_code, 400, f'Expected 400 for {payload}')
+            resp_join = self.client.post(
+                '/api/join-room/',
+                data=payload,
+                content_type='application/json',
+            )
+            self.assertEqual(resp_join.status_code, 400, f'Expected 400 for {payload}')
+
+    def test_locked_player_refetch_missing_returns_404(self):
+        from . import views
+        from django.test import RequestFactory
+
+        room, players = create_started_game(2)
+        p0 = players[0]
+        rf = RequestFactory()
+        req = rf.post('/api/draw-card/', HTTP_X_PLAYER_TOKEN=p0.token)
+        calls = {'n': 0}
+        real_get = Player.objects.select_related('room').get
+
+        def flaky_get(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise Player.DoesNotExist()
+            return real_get(*args, **kwargs)
+
+        with patch('game.views.Player.objects.select_related') as mock_sr:
+            mock_sr.return_value.get.side_effect = flaky_get
+            player, err = views._get_authenticated_player(req, {'player_id': p0.id}, lock_room=True)
+
+        self.assertIsNone(player)
+        self.assertIsNotNone(err)
+        self.assertEqual(err.status_code, 404)
+
+    def test_vercel_requires_secret_key(self):
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        env['VERCEL'] = '1'
+        env.pop('DJANGO_SECRET_KEY', None)
+        proc = subprocess.run(
+            [sys.executable, '-c', 'import carrots_game.settings'],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('ImproperlyConfigured', proc.stderr)
+
+    def test_finished_at_set_once_and_serialized(self):
+        room, players = create_started_game(2)
+        self.assertIsNone(room.finished_at)
+        game_logic.finish_round_now(room)
+        room.refresh_from_db()
+        first_finished = room.finished_at
+        self.assertIsNotNone(first_finished)
+
+        # Calling save or finish_round_now again preserves original finished_at
+        room.save()
+        game_logic.finish_round_now(room)
+        room.refresh_from_db()
+        self.assertEqual(room.finished_at, first_finished)
+
+        r_scores = self.client.get(f'/api/scores/{room.code}/').json()
+        r_state = self.client.get(f'/api/game-state/{room.code}/').json()
+        self.assertEqual(r_scores['finished_at'], first_finished.isoformat())
+        self.assertEqual(r_state['finished_at'], first_finished.isoformat())
+
+        game_logic.start_game(room, increment_round=True)
+        room.refresh_from_db()
+        self.assertIsNone(room.finished_at)
+
+    def test_match_miss_reports_kept_face_down_and_penalties(self):
+        # 0 unseen
+        room, players = create_started_game(2)
+        p0 = players[0]
+        p0.carrots = [make_card('2', 'hearts')]
+        p0.save()
+        room.deck = []
+        room.discard_pile = [make_card('K', 'spades')]
+        room.match_open = True
+        room.save()
+        res0, err0 = game_logic.try_match_carrot(p0, 0)
+        self.assertIsNone(err0)
+        self.assertTrue(res0['kept_face_down'])
+        self.assertEqual(res0['penalties_added'], 0)
+        p0.room.refresh_from_db()
+        self.assertTrue(p0.room.action_log[-1]['kept_face_down'])
+        self.assertEqual(p0.room.action_log[-1]['penalties_added'], 0)
+
+        # 1 unseen
+        room = p0.room
+        room.deck = [make_card('3', 'clubs')]
+        room.discard_pile = [make_card('K', 'spades')]
+        room.match_open = True
+        room.save()
+        p0.refresh_from_db()
+        res1, err1 = game_logic.try_match_carrot(p0, 0)
+        self.assertIsNone(err1)
+        self.assertTrue(res1['kept_face_down'])
+        self.assertEqual(res1['penalties_added'], 1)
+        p0.room.refresh_from_db()
+        self.assertTrue(p0.room.action_log[-1]['kept_face_down'])
+        self.assertEqual(p0.room.action_log[-1]['penalties_added'], 1)
+
+        # >= 2 unseen
+        room = p0.room
+        room.deck = [make_card('4', 'diamonds'), make_card('5', 'hearts')]
+        room.discard_pile = [make_card('K', 'spades')]
+        room.match_open = True
+        room.save()
+        p0.refresh_from_db()
+        res2, err2 = game_logic.try_match_carrot(p0, 0)
+        self.assertIsNone(err2)
+        self.assertFalse(res2['kept_face_down'])
+        self.assertEqual(res2['penalties_added'], 2)
+        p0.room.refresh_from_db()
+        self.assertFalse(p0.room.action_log[-1]['kept_face_down'])
+        self.assertEqual(p0.room.action_log[-1]['penalties_added'], 2)
+
+    def test_waiting_room_latecomer_human_and_bot_seeded(self):
+        room = Room.objects.create(target_score=50, round_number=2, state='waiting')
+        room.round_history = [{'round': 1, 'scores': []}]
+        room.save()
+        host = Player.objects.create(room=room, name='Host', position=0, is_host=True, total_score=20)
+        Player.objects.create(room=room, name='Guest', position=1, total_score=36)
+
+        r_join = self.client.post(
+            '/api/join-room/',
+            data=json.dumps({'room_code': room.code, 'name': 'LateHuman'}),
+            content_type='application/json',
+        )
+        self.assertEqual(r_join.status_code, 200)
+        late_human = Player.objects.get(id=r_join.json()['player_id'])
+        self.assertEqual(late_human.total_score, 36)
+
+        r_bot = self.client.post(
+            '/api/add-bot/',
+            data=json.dumps({'player_id': host.id, 'difficulty': 'medium'}),
+            content_type='application/json',
+            HTTP_X_PLAYER_TOKEN=host.token,
+        )
+        self.assertEqual(r_bot.status_code, 200)
+        late_bot = Player.objects.get(id=r_bot.json()['bot_id'])
+        self.assertEqual(late_bot.total_score, 36)

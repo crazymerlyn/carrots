@@ -89,6 +89,7 @@ class Room(models.Model):
     target_score = models.IntegerField(default=0)
     turn_timer_seconds = models.IntegerField(default=0)
     turn_started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
     round_history = models.JSONField(default=list)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True, db_index=True)
@@ -211,3 +212,13 @@ class Player(models.Model):
 
     def __str__(self):
         return f"{self.name} in Room {self.room.code}"
+
+
+class RateLimitBucket(models.Model):
+    """Fixed-window per-IP/player rate-limit counter shared across serverless instances."""
+    key = models.CharField(max_length=128, unique=True)
+    count = models.PositiveIntegerField(default=0)
+    expires_at = models.DateTimeField(db_index=True)
+
+    def __str__(self):
+        return f"RateLimitBucket({self.key}={self.count})"

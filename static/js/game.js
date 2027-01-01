@@ -4,6 +4,7 @@ let roomCode = null;
 let isHost = false;
 let lastKnownIsHost = false;
 let sessionEpoch = 0;
+let pollSeq = 0;
 let gameState = null;
 let currentEtag = null;
 let pollTimer = null;
@@ -1052,6 +1053,7 @@ function showNewReactions() {
 async function refreshGameState(force = false, { suppressReplay = false } = {}) {
     if (!roomCode) return;
     const reqEpoch = sessionEpoch;
+    const reqSeq = ++pollSeq;
     const reqRoom = roomCode;
     try {
         const query = playerId ? `?player_id=${playerId}` : '';
@@ -1064,7 +1066,7 @@ async function refreshGameState(force = false, { suppressReplay = false } = {}) 
         }
 
         const response = await fetch(`${API_BASE}/game-state/${reqRoom}/${query}`, { method: 'GET', headers });
-        if (reqEpoch !== sessionEpoch || !roomCode || roomCode !== reqRoom) return;
+        if (reqEpoch !== sessionEpoch || reqSeq !== pollSeq || !roomCode || roomCode !== reqRoom) return;
         if (response.status === 304) {
             maybeScheduleAiStep();
             return;
@@ -1081,14 +1083,14 @@ async function refreshGameState(force = false, { suppressReplay = false } = {}) 
             } catch {
                 // fallback message
             }
-            if (reqEpoch !== sessionEpoch || !roomCode || roomCode !== reqRoom) return;
+            if (reqEpoch !== sessionEpoch || reqSeq !== pollSeq || !roomCode || roomCode !== reqRoom) return;
             backToLobby(true);
             showToast(reason, 'info');
             return;
         }
 
         const text = await response.text();
-        if (reqEpoch !== sessionEpoch || !roomCode || roomCode !== reqRoom) return;
+        if (reqEpoch !== sessionEpoch || reqSeq !== pollSeq || !roomCode || roomCode !== reqRoom) return;
         let state = {};
         try {
             state = text ? JSON.parse(text) : {};
@@ -1097,6 +1099,17 @@ async function refreshGameState(force = false, { suppressReplay = false } = {}) 
         }
         if (!response.ok) {
             throw new Error(state.error || 'API error');
+        }
+
+        if (
+            state.room_code === reqRoom
+            && gameState
+            && gameState.room_code === reqRoom
+            && typeof state.state_version === 'number'
+            && typeof gameState.state_version === 'number'
+            && state.state_version < gameState.state_version
+        ) {
+            return;
         }
 
         const newEtag = response.headers?.get?.('ETag') || response.headers?.get?.('etag');
@@ -1635,6 +1648,7 @@ async function startGame() {
     await withActionLock(async () => {
         try {
             await apiCall('/start-game/', 'POST', { player_id: playerId });
+            sessionEpoch += 1;
             resetLocalRoundTracking();
             await refreshGameState(true);
             showScreen('game-screen');
@@ -1649,6 +1663,7 @@ async function playAgain() {
     await withActionLock(async () => {
         try {
             await apiCall('/play-again/', 'POST', { player_id: playerId });
+            sessionEpoch += 1;
             resetLocalRoundTracking();
             await refreshGameState(true);
             showScreen('game-screen');
@@ -1663,6 +1678,7 @@ async function returnToWaitingRoom() {
     await withActionLock(async () => {
         try {
             await apiCall('/return-to-waiting/', 'POST', { player_id: playerId });
+            sessionEpoch += 1;
             resetLocalRoundTracking();
             await refreshGameState(true);
             showWaitingScreen();
@@ -1931,9 +1947,25 @@ function updateTurnTimerDisplay() {
     const turnKey = `${gameState.round_number}:${gameState.current_player_id}:${gameState.turn_started_at}`;
     if (remainingMs <= 0 && (isHost || remainingMs <= -2000) && timedOutTurnKey !== turnKey) {
         timedOutTurnKey = turnKey;
+        const reqEpoch = sessionEpoch;
+        const scheduleRetry = () => {
+            setTimeout(() => {
+                if (reqEpoch === sessionEpoch && timedOutTurnKey === turnKey) {
+                    timedOutTurnKey = null;
+                }
+            }, 1000);
+        };
         apiCall('/timeout-turn/', 'POST', { player_id: playerId })
-            .then(() => refreshGameState(true))
-            .catch(() => {});
+            .then((res) => {
+                if (res && res.timed_out === false && res.reason === 'not_expired') {
+                    scheduleRetry();
+                    return;
+                }
+                return refreshGameState(true);
+            })
+            .catch(() => {
+                scheduleRetry();
+            });
     }
 }
 
@@ -2756,7 +2788,9 @@ function runNewLogAnimations(preRects) {
                 const slotKey = `${hl.player_id}:${hl.carrot_index}`;
                 const slotRect = preRects.slots[slotKey] || postRects.slots[slotKey];
                 const slotEl = document.querySelector(`.card[data-player-id="${hl.player_id}"][data-carrot-index="${hl.carrot_index}"]`);
-                if (entry.card && slotRect) {
+                const keptFaceDown = Boolean(entry.kept_face_down);
+                const penCount = typeof entry.penalties_added === 'number' ? entry.penalties_added : (keptFaceDown ? 0 : 2);
+                if (!keptFaceDown && entry.card && slotRect) {
                     animateCardFlight(slotRect, discardPost, renderCardInner(entry.card), `face-up ${cardVisualClasses(entry.card)}`);
                     pulseElement(discardEl, 'card-land', 300);
                 }
@@ -2765,8 +2799,18 @@ function runNewLogAnimations(preRects) {
                 const allPostKeys = Object.keys(postRects.slots).filter(k => k.startsWith(`${hl.player_id}:`));
                 const lastSlotKey = allPostKeys.sort((a, b) => Number(a.split(':')[1]) - Number(b.split(':')[1])).pop();
                 const toRect2 = (lastSlotKey && lastSlotKey !== slotKey) ? postRects.slots[lastSlotKey] : toRect1;
-                animateCardFlight(deckRect, toRect1, '', 'card-back');
-                if (toRect2) animateCardFlight(deckRect, toRect2, '', 'card-back');
+                if (keptFaceDown) {
+                    if (penCount >= 1 && (toRect2 || toRect1)) {
+                        animateCardFlight(deckRect, toRect2 || toRect1, '', 'card-back');
+                    }
+                } else {
+                    if (penCount >= 1 && toRect1) {
+                        animateCardFlight(deckRect, toRect1, '', 'card-back');
+                    }
+                    if (penCount >= 2 && toRect2) {
+                        animateCardFlight(deckRect, toRect2, '', 'card-back');
+                    }
+                }
             }
         }, idx * 180);
     });
@@ -2977,9 +3021,16 @@ async function executeMatch(carrotIndex) {
                 if (result.revealed_card) {
                     setTempPeek(playerId, carrotIndex, result.revealed_card, 'MISS', true, 1600);
                 }
-                const penText = result.penalties_added > 0
-                    ? `Discarded + ${result.penalties_added} penalty carrot(s).`
-                    : 'Deck empty — card returned face-down.';
+                let penText;
+                if (result.kept_face_down) {
+                    penText = result.penalties_added > 0
+                        ? `Kept face-down + ${result.penalties_added} penalty carrot(s).`
+                        : 'Deck empty — card returned face-down.';
+                } else {
+                    penText = result.penalties_added > 0
+                        ? `Discarded + ${result.penalties_added} penalty carrot(s).`
+                        : 'Deck empty — card returned face-down.';
+                }
                 showToast(`❌ Flipped ${cardText} — didn't match! ${penText} Snapping closed.`, 'error');
                 await refreshGameState(true);
             }
@@ -3146,7 +3197,7 @@ async function showGameOver() {
         const finalPlaysBox = document.getElementById('gameover-final-plays');
         const finalPlaysList = document.getElementById('gameover-final-plays-list');
 
-        const roundKey = `${roomCode}:${result.round_number || 1}:${(result.round_history || []).length}:${result.state_version ?? 0}`;
+        const roundKey = `${roomCode}:${result.round_number || 1}:${result.finished_at || (result.round_history || []).length}`;
         const myEntry = result.scores.find(s => s.player_id === playerId);
         if (myEntry && lastShownGameOverRoundKey !== roundKey) {
             lastShownGameOverRoundKey = roundKey;

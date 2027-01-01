@@ -3,9 +3,17 @@ import sys
 from pathlib import Path
 import dj_database_url
 
+from django.core.exceptions import ImproperlyConfigured
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'django-insecure-dev-key-change-in-production')
+ON_VERCEL = bool(os.environ.get('VERCEL'))
+
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY')
+if not SECRET_KEY:
+    if ON_VERCEL:
+        raise ImproperlyConfigured('DJANGO_SECRET_KEY environment variable must be set on Vercel')
+    SECRET_KEY = 'django-insecure-dev-key-change-in-production'
 
 DEBUG = os.environ.get('DEBUG', 'False').lower() == 'true'
 
